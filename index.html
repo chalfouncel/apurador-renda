@@ -678,23 +678,117 @@ function tabelaDoBanco(items,ref){
   }
   return validarPagina({completa:true,meses:[...new Set(registros.map(r=>r.data.slice(0,7)))],transacoes,movimentos:registros.map(({valor,saldo})=>({valor,saldo}))});
 }
+function cabecalhoSaldos(items){
+  const cols=items.filter(i=>i.str.trim()).map(i=>({s:i.str.trim(),x:i.transform[4],y:i.transform[5]}));
+  for(const d of cols.filter(c=>/^data$/i.test(c.s))){
+    const linha=cols.filter(c=>Math.abs(c.y-d.y)<3);
+    const valor=linha.find(c=>/^valor(?:\s*\(R\$\))?$/i.test(c.s));
+    const saldo=linha.find(c=>/^saldo(?:\s*\(R\$\))?$/i.test(c.s));
+    if(valor && saldo && valor.x>d.x && saldo.x>valor.x) return {d,valor,saldo,cols};
+  }
+  return null;
+}
+function lerTabelaSaldos(items,ref){
+  const cab=cabecalhoSaldos(items);
+  const transacoes=[],eventos=[],meses=new Set();
+  if(!cab){
+    if(items.some(i=>/^\d{2}\/\d{2}\/\d{4}$/.test(i.str.trim()))) throw Error("Página com datas sem cabeçalho das colunas de valores.");
+    return {completa:true,meses:[],transacoes,eventos};
+  }
+  const {cols,d,valor,saldo}=cab;
+  const datas=cols.filter(c=>c.y<d.y && Math.abs(c.x-d.x)<4 && /^\d{2}\/\d{2}\/\d{4}$/.test(c.s)).sort((a,b)=>b.y-a.y);
+  for(const [k,c] of datas.entries()){
+    const data=c.s.split("/").reverse().join("-");
+    const prox=datas[k+1];
+    const partes=cols.filter(i=>i.y<=c.y+3 && i.y>(prox?prox.y+3:c.y-45) && i.x>d.x+4);
+    const numeros=partes.filter(i=>Math.abs(i.y-c.y)<4 && i.x>=valor.x-5 && /^(?:R\$\s*)?-?[\d.]+,\d{2}$/.test(i.s));
+    if(numeros.length!==1) throw Error("Colunas de valor e saldo ambíguas em "+c.s+".");
+    const num=numeros[0], quantia=centavosBR(num.s);
+    if(num.x>=saldo.x-5){eventos.push({data,saldo:quantia});continue;}
+    const descricao=partes.filter(i=>i.x<valor.x-5).sort((a,b)=>Math.abs(b.y-a.y)<3?a.x-b.x:b.y-a.y).map(i=>i.s).join(" ");
+    if(!descricao) throw Error("Movimento sem descrição em "+c.s+".");
+    meses.add(data.slice(0,7));
+    eventos.push({data,valor:quantia});
+    if(quantia>0) transacoes.push({data,centavos:quantia,descricao,...classificarCredito(descricao,ref)});
+  }
+  return validarPagina({completa:true,meses:[...meses],transacoes,eventos});
+}
+function conciliarSaldosDatados(paginas){
+  const ev=paginas.flatMap(p=>p.eventos);
+  if(ev.length<2 || ev[0].saldo===undefined || ev.at(-1).saldo===undefined)
+    return {entradas:null,motivo:"faltam saldos nas extremidades da tabela"};
+  if(ev[0].data>ev.at(-1).data) ev.reverse();
+  let saldo=ev[0].saldo, entradas=0;
+  for(let i=1;i<ev.length;i++){
+    const e=ev[i];
+    if(e.data<ev[i-1].data) throw Error("Ordem das datas inconsistente na tabela.");
+    if(e.valor!==undefined){
+      saldo=somaExata(saldo,e.valor);
+      if(e.valor>0) entradas=somaExata(entradas,e.valor);
+    }else if(saldo!==e.saldo) throw Error("Saldo em "+dataBR(e.data)+": banco "+moeda(e.saldo)+", calculado "+moeda(saldo)+", diferença "+moeda(e.saldo-saldo)+". PDF bloqueado.");
+  }
+  return {entradas};
+}
+async function itensDaPagina(pdf,n){
+  const pg=await pdf.getPage(n);
+  try {return (await pg.getTextContent()).items;} finally {pg.cleanup();}
+}
+
 function totalImpresso(texto){
-  const achados=[...texto.matchAll(/\b(?:total (?:de |das )?entradas|entradas)\s*:\s*R\$\s*([\d.]+,\d{2})/gi)];
-  return achados.map(m=>centavosBR(m[1]));
+  const encontrados=[];
+  const rotulo="(?:total (?:geral )?(?:(?:de|das|dos) )?(?:entradas|créditos)|entradas|créditos recebidos)";
+  const data="(?:\\d{2}/)?(?:0[1-9]|1[0-2])/\\d{4}";
+  const linha=new RegExp("^\\s*(?:("+data+")\\s*[-–:]?\\s*)?"+rotulo+"(?:\\s+(?:do período|do mês))?(?:\\s*[-–:(]?\\s*("+data+")\\)?)?\\s*:?\\s*(?:R\\$\\s*)?\\+?\\s*([\\d.]+,\\d{2})\\s*$","i");
+  const linhas=texto.split(/\r?\n/);
+  for(let i=0;i<linhas.length;i++){
+    let m=linha.exec(linhas[i]);
+    if(!m && i+1<linhas.length && /^\s*(?:R\$\s*)?\+?\s*[\d.]+,\d{2}\s*$/i.test(linhas[i+1])){
+      m=linha.exec(linhas[i]+" "+linhas[i+1]);
+      if(m) i++;
+    }
+    if(!m) continue;
+    const periodo=(m[1]||m[2]||"").split("/").reverse().join("-");
+    encontrados.push({periodo,valor:centavosBR(m[3])});
+  }
+  return encontrados;
 }
 function conferirArquivo(nome,paginas,totais,saldoInicial,saldoFinal){
-  const entradas=paginas.flatMap(p=>p.transacoes).reduce((s,t)=>somaExata(s,t.centavos),0);
-  if(totais.length!==1) return null;
-  if(saldoInicial!==null){
-    let saldo=saldoInicial;
+  const porMes=new Map(), porDia=new Map();
+  let entradas=0;
+  for(const p of paginas) for(const t of p.transacoes){
+    entradas=somaExata(entradas,t.centavos);
+    for(const [mapa,chave] of [[porMes,t.data.slice(0,7)],[porDia,t.data]])
+      mapa.set(chave,somaExata(mapa.get(chave)||0,t.centavos));
+  }
+  function conferir(rotulo,impresso,lido){
+    if(impresso!==lido) throw Error(nome+" · "+rotulo+": banco "+moeda(impresso)+", lido "+moeda(lido)+", diferença "+moeda(impresso-lido)+". PDF bloqueado.");
+  }
+  let saldosConferidos=false;
+  if(saldoInicial!==null && saldoFinal!==null){
+    let saldo=saldoInicial, creditos=0, quantidade=0;
     for(const p of paginas) for(const r of p.movimentos){
       saldo=somaExata(saldo,r.valor);
-      if(saldo!==r.saldo) throw Error(p.origem+" · Saldo após o lançamento diverge. PDF bloqueado.");
+      conferir(p.origem+" · saldo após lançamento",r.saldo,saldo);
+      if(r.valor>0) creditos=somaExata(creditos,r.valor);
+      quantidade++;
     }
-    if(saldo!==saldoFinal) throw Error(nome+" · Saldo final divergente.");
+    conferir("Saldo final",saldoFinal,saldo);
+    conferir("Créditos da tabela",creditos,entradas);
+    saldosConferidos=quantidade>0;
   }
-  if(entradas!==totais[0]) throw Error(nome+" · Banco "+moeda(totais[0])+"; créditos lidos "+moeda(entradas)+"; diferença "+moeda(totais[0]-entradas)+". PDF bloqueado.");
-  return entradas;
+  const gerais=totais.filter(t=>!t.periodo);
+  const meses=new Set(), dias=new Set();
+  for(const t of totais.filter(t=>t.periodo)){
+    const mensal=t.periodo.length===7;
+    conferir(t.periodo,t.valor,(mensal?porMes:porDia).get(t.periodo)||0);
+    (mensal?meses:dias).add(t.periodo);
+  }
+  const documentados=new Set(paginas.flatMap(p=>p.meses));
+  const coberturaMensal=meses.size>0 && [...documentados,...porMes.keys()].every(m=>meses.has(m));
+  if(gerais.length===1) conferir("Total de entradas",gerais[0].valor,entradas);
+  if(gerais.length>1) return {entradas:null,motivo:"vários totais sem período identificado"};
+  if(gerais.length===1 || saldosConferidos || coberturaMensal) return {entradas};
+  return {entradas:null,motivo:totais.length?"subtotais sem cobertura mensal completa":"total de entradas não localizado no texto e sem saldos conciliáveis"};
 }
 
 async function apurar() {
@@ -713,9 +807,13 @@ async function apurar() {
       const total=pdf?.numPages||1;
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
       const tabular=/ID\s+da\s+opera[çc][aã]o/i.test(capa)&&/detalhe\s+dos\s+movimentos/i.test(capa);
+      const itensCapa=pdf&&!tabular?await itensDaPagina(pdf,1):[];
+      const cab=cabecalhoSaldos(itensCapa);
+      const primeiraData=cab?.cols.filter(c=>Math.abs(c.x-cab.d.x)<4 && c.y<cab.d.y && /^\d{2}\/\d{2}\/\d{4}$/.test(c.s)).sort((a,b)=>b.y-a.y)[0];
+      const comSaldos=primeiraData && cab.cols.some(c=>Math.abs(c.y-primeiraData.y)<4 && c.x>=cab.saldo.x-5 && /^-?[\d.]+,\d{2}$/.test(c.s)) && !cab.cols.some(c=>Math.abs(c.y-primeiraData.y)<4 && c.x>cab.d.x+4 && c.x<cab.saldo.x-5);
       const saldoImpresso=rotulo=>{
         const m=capa.match(new RegExp(rotulo+"\\s*:\\s*R\\$\\s*(-?[\\d.]+,\\d{2})","i"));
-        if(!m) throw Error(f.name+" · "+rotulo+" ilegível.");
+        if(!m) return null;
         return centavosBR(m[1]);
       };
       for(let n=1;n<=total;n++) {
@@ -733,6 +831,10 @@ async function apurar() {
               const pg=await pdf.getPage(n);
               try {leitura=tabelaDoBanco((await pg.getTextContent()).items,referencia);}
               finally {pg.cleanup();}
+            }else if(comSaldos){
+              leitura=lerTabelaSaldos(n===1?itensCapa:await itensDaPagina(pdf,n),referencia);
+              const datas=capa.match(/(\d{2}\/\d{2}\/\d{4})\s+(?:até|a)\s+(\d{2}\/\d{2}\/\d{4})/i);
+              if(n===1 && datas) leitura.periodo=datas[1]+" até "+datas[2];
             }else leitura=await analisarPagina(f,pdf,n,contexto);
             leituras.set(chave,{...leitura,origem});
           }
@@ -740,8 +842,12 @@ async function apurar() {
         }
         paginas.push(leituras.get(chave));
       }
-      const entradas=conferirArquivo(f.name,paginas,totais,tabular?saldoImpresso("Saldo inicial"):null,tabular?saldoImpresso("Saldo final"):null);
-      processados.push({nome:f.name,paginas,entradas});
+      let resultado=conferirArquivo(f.name,paginas,totais,tabular?saldoImpresso("Saldo inicial"):null,tabular?saldoImpresso("Saldo final"):null);
+      if(comSaldos){
+        const comprovado=conciliarSaldosDatados(paginas);
+        if(comprovado.entradas!==null && (resultado.entradas!==null || totais.length===0)) resultado=comprovado;
+      }
+      processados.push({nome:f.name,paginas,...resultado});
     } catch(e){
       if(paginas.length===(pdf?.numPages||1)) for(let n=1;n<=paginas.length;n++) leituras.delete(JSON.stringify([i,n,referencia]));
       throw e;
@@ -756,7 +862,7 @@ async function apurar() {
       ids.add(id);
     }
   }
-  relatorio={...consolidar(processados),referencia,finalidade,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome),banco:processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
+  relatorio={...consolidar(processados),referencia,finalidade,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
   mostrarResultado();
   avisar("Leitura concluída. O período foi identificado a partir dos extratos.");
 }
