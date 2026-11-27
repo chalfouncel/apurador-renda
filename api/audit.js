@@ -218,6 +218,20 @@ async function acessoConfirmado(req,res){
     if(!auth.ok)throw Error();
     const u=await auth.json();
     if(!u.id)throw Error();
+    const consulta=await fetch(urlProjeto+"/rest/v1/apurador_acessos?user_id=eq."+encodeURIComponent(u.id)+"&select=troca_senha_pendente",opcoes);
+    if(!consulta.ok) throw Error();
+    const [autorizacao]=await consulta.json();
+    if(autorizacao){
+      if(autorizacao.troca_senha_pendente || !u.email_confirmed_at){
+        res.status(403).json({error:"Confirme seu e-mail e defina a nova senha.",primeiroAcesso:true});
+        return false;
+      }
+      if(req.body?.operacao==="acesso"){
+        res.status(200).json({vip:false,permanente:true,expira:null});
+        return false;
+      }
+      return true;
+    }
     let vip=u.id==="d0cb0d94-62f5-4a87-86fc-d0f36743a857"&&u.email==="chalfouncorretor@gmail.com",expira=null;
     if(!vip){
       const r=await fetch(urlProjeto+"/rest/v1/profiles?id=eq."+encodeURIComponent(u.id)+"&select=role,subscription_status,subscription_expires_at",opcoes);
