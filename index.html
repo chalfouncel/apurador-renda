@@ -99,7 +99,7 @@ label { display: block; font-size: 0.8rem; font-weight: 700; color: #343a40; mar
   .auth-status-err { color: #dc2626; }
   .auth-status-ok { color: #16a34a; }
 
-  #barreira {
+  #barreira,#definirSenha {
     display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
     background: rgba(15, 23, 42, 0.96); z-index: 9998; align-items: center; justify-content: center; padding: 16px;
   }
@@ -110,7 +110,7 @@ label { display: block; font-size: 0.8rem; font-weight: 700; color: #343a40; mar
   .barrier-box h3 { color: #d4af37; font-size: 1.3rem; margin-bottom: 10px; }
   .barrier-box p { color: #cbd5e1; font-size: 0.88rem; line-height: 1.45; margin-bottom: 20px; }
 [hidden]{display:none!important}
-#entrada,#barreira{overflow:auto;align-items:safe center;display:flex}
+#entrada,#barreira,#definirSenha{overflow:auto;align-items:safe center;display:flex}
 .user-bar{display:flex;gap:10px}.user-bar span{overflow-wrap:anywhere}
 .auth-box label{font-size:0;text-align:left;margin:0}
 .auth-box label:focus-within{color:var(--text)}
@@ -141,9 +141,20 @@ input,select{min-width:0}
       <label class="opcional">Senha<input placeholder="Senha ou código" id="loginSenha" name="password" autocomplete="current-password" type="password" required></label>
       <div class="acoes"><button class="btn btn-primary" id="entrar" type="submit">Entrar</button></div>
       <div class="acoes"><button class="btn btn-next" type="button" id="cadastrar">Criar conta</button><button class="btn btn-maintenance" type="button" id="manutencao">Solicitar código de manutenção</button></div><p id="erroLogin" role="status"></p>
+      <button class="btn-logout-link" id="enviarAcesso" type="button">Primeiro acesso ou esqueci a senha</button>
     </form>
   </section>
 </main>
+<main id="definirSenha" hidden><section class="barrier-box">
+  <h3>Defina sua nova senha</h3>
+  <form id="formNovaSenha">
+    <label>Nova senha<input id="novaSenhaAcesso" type="password" autocomplete="new-password" minlength="10" required></label>
+    <label>Confirme a senha<input id="confirmarNovaSenha" type="password" autocomplete="new-password" minlength="10" required></label>
+    <button class="btn btn-primary" id="salvarNovaSenha" type="submit">Salvar nova senha</button>
+    <p id="notaNovaSenha" role="status"></p>
+    <button class="btn-logout-link" id="sairNovaSenha" type="button">Sair</button>
+  </form>
+</section></main>
 <main id="barreira" hidden><section class="barrier-box"><h3>Acesso ao Apurador</h3><p id="mensagemBarreira" role="status">Verificando acesso…</p><a class="btn btn-primary" hidden id="pagar" target="_blank" rel="noopener" href="https://www.asaas.com/c/uv6kefogcnoxdvkp">Liberar 2 horas por R$ 5,00</a><div class="acoes"><button class="btn btn-next" id="revalidar">Conferir acesso</button><button class="btn-logout-link" id="sairBarreira">Sair</button></div></section></main><main id="aplicativo" hidden><div class="user-bar"><span id="contaAtiva"></span><button class="btn-logout-link" id="sairLogin" type="button">Sair</button></div><header><img class="app-header-logo" src="./logo.png" alt="M&amp;IC"><div><h1>APURADOR DE RENDA</h1><p>M&amp;IC Corretores de Imóveis</p></div></header><div class="container">
   <p id="status" role="status" aria-live="polite">Anexe o RG ou a CNH para iniciar a leitura.</p>
   <section class="card">
@@ -236,9 +247,9 @@ function limparPessoa() {
   pessoa=null; el("secaoExtratos").hidden=false; limparExtratos();
 }
 const cliente=window.supabase?.createClient('https://uztsmkhlvoemjbbyebcr.supabase.co','sb_publishable_nmolEh_G5_hKcfdgy2Xpeg_s4T6ePAz');
-let sessaoUid="", versaoAcesso=0, timerAcesso;
+let sessaoUid="", versaoAcesso=0, timerAcesso, recuperacao=false, primeiroAcesso=false;
 function tela(id){
-  for(const nome of ["entrada","barreira","aplicativo"]) el(nome).hidden=nome!==id;
+  for(const nome of ["entrada","barreira","definirSenha","aplicativo"]) el(nome).hidden=nome!==id;
 }
 async function statusConta(){
   const versao=++versaoAcesso;
@@ -253,14 +264,16 @@ async function statusConta(){
     const j=await r.json();
     if(versao!==versaoAcesso)return;
     if(r.status===401){await cliente.auth.signOut({scope:"local"});location.reload();return;}
+    primeiroAcesso=j.primeiroAcesso===true;
+    if(primeiroAcesso||recuperacao){tela("definirSenha");return;}
     if(!r.ok){
       tela("barreira");el("mensagemBarreira").textContent=j.error||"Não foi possível conferir o acesso.";
       el("pagar").hidden=r.status!==403||j.manutencao===true;
       return;
     }
-    el("contaAtiva").textContent=session.user.email+" · "+(j.vip?"Acesso VIP":"Acesso até "+new Date(j.expira).toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"}));
+    el("contaAtiva").textContent=session.user.email+" · "+(j.permanente?"Acesso permanente":j.vip?"Acesso VIP":"Acesso até "+new Date(j.expira).toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"}));
     tela("aplicativo");
-    if(!j.vip)timerAcesso=setTimeout(()=>{tela("barreira");el("pagar").hidden=true;void statusConta();},Math.min(2147483647,Math.max(0,Date.parse(j.expira)-Date.now())));
+    if(!j.vip&&!j.permanente)timerAcesso=setTimeout(()=>{tela("barreira");el("pagar").hidden=true;void statusConta();},Math.min(2147483647,Math.max(0,Date.parse(j.expira)-Date.now())));
   }catch{
     if(versao!==versaoAcesso)return;
     tela(sessaoUid?"barreira":"entrada");el("pagar").hidden=true;
@@ -277,8 +290,43 @@ async function credenciais(cadastro){
     if(error)throw error;
     el("loginSenha").value="";
     if(data.session)await statusConta();else el("erroLogin").textContent="Confira seu e-mail para confirmar a conta.";
-  }catch(e){el("erroLogin").textContent=e.message||"Falha ao entrar.";}finally{botao.disabled=false;}
+  }catch(e){el("erroLogin").textContent=e.code==="email_not_confirmed"?"Use Primeiro acesso para receber o link por e-mail.":e.message||"Falha ao entrar.";}finally{botao.disabled=false;}
 }
+el("enviarAcesso").onclick=async()=>{
+  const campo=el("loginUsuario"), botao=el("enviarAcesso");
+  if(!campo.reportValidity())return;
+  botao.disabled=true;
+  try{
+    const {error}=await cliente.auth.resetPasswordForEmail(campo.value.trim(),{redirectTo:location.origin+"/"});
+    if(error)throw error;
+    el("erroLogin").textContent="Confira a caixa de entrada e o spam. Use o link para definir sua senha.";
+  }catch(e){el("erroLogin").textContent=e.message||"Falha ao solicitar o link.";}
+  finally{botao.disabled=false;}
+};
+el("formNovaSenha").onsubmit=async evento=>{
+  evento.preventDefault();
+  const senha=el("novaSenhaAcesso").value, botao=el("salvarNovaSenha"), nota=el("notaNovaSenha");
+  if(senha==="123456"||senha!==el("confirmarNovaSenha").value){
+    nota.textContent="Use uma nova senha e repita o mesmo valor no campo de confirmação.";
+    return;
+  }
+  botao.disabled=true;
+  try{
+    const {error}=await cliente.auth.updateUser({password:senha});
+    if(error)throw error;
+    if(primeiroAcesso){
+      const {data,error:falha}=await cliente.rpc("apurador_concluir_primeiro_acesso");
+      if(falha||data!==true)throw falha||Error("Não foi possível liberar o acesso.");
+    }
+    const {error:falhaSaida}=await cliente.auth.signOut({scope:"local"});
+    if(falhaSaida)throw falhaSaida;
+    recuperacao=false;primeiroAcesso=false;sessaoUid="";
+    el("formNovaSenha").reset();
+    tela("entrada");
+    el("erroLogin").textContent="Senha definida. Entre com sua nova senha.";
+  }catch(e){nota.textContent=e.message||"Falha ao definir a senha.";}
+  finally{botao.disabled=false;}
+};
 el("formLogin").onsubmit=e=>{e.preventDefault();void credenciais(false);};
 el("cadastrar").onclick=()=>credenciais(true);
 el("manutencao").onclick=async()=>{
@@ -291,12 +339,12 @@ el("manutencao").onclick=async()=>{
   }catch(e){el("erroLogin").textContent=e.message;}finally{el("manutencao").disabled=false;}
 };
 el("revalidar").onclick=statusConta;
-el("sairLogin").onclick=el("sairBarreira").onclick=async()=>{
+el("sairLogin").onclick=el("sairBarreira").onclick=el("sairNovaSenha").onclick=async()=>{
   const {error}=await cliente.auth.signOut({scope:"local"});
   if(error){alert("Falha ao encerrar a sessão. Tente novamente.");return;}
   location.reload();
 };
-if(cliente)cliente.auth.onAuthStateChange(()=>{setTimeout(statusConta,0);});
+if(cliente)cliente.auth.onAuthStateChange(evento=>{if(evento==="PASSWORD_RECOVERY")recuperacao=true;setTimeout(statusConta,0);});
 else el("erroLogin").textContent="O Supabase não carregou. Atualize a página.";
 async function tokenAtual(){
   const {data:{session}}=await cliente.auth.getSession();
@@ -363,16 +411,40 @@ async function pagina(f,pdf,n,visual=false) {
     return {texto:texto.slice(0,65000),imagem:jpeg(canvas)};
   } finally { p.cleanup(); }
 }
+async function validarAnexosDeIdentificacao(arquivos,campo){
+  for(const arquivo of arquivos){
+    const pdf=await abrirPDF(arquivo);
+    if(!pdf) continue;
+    try {
+      for(let n=1;n<=pdf.numPages;n++){
+        const {texto}=await pagina(arquivo,pdf,n);
+        const t=normal(texto);
+        const cabecalho=/\bEXTRATO (?:DA |DE )?CONTA (?:CORRENTE|POUPANCA)\b/.test(t);
+        const movimentacao=/\b(?:PIX (?:RECEBIDO|ENVIADO)|TRANSFERENCIA (?:RECEBIDA|ENVIADA)|SALDO (?:INICIAL|FINAL)|DATA LANCAMENTOS)\b/.test(t);
+        const tabela=movimentacao&&/\b(?:SALDO|TOTAL DE ENTRADAS)\b/.test(t)&&/\b(?:LANCAMENTOS|MOVIMENTACOES|PERIODO DE VISUALIZACAO)\b/.test(t);
+        if(cabecalho||tabela) throw Error(arquivo.name+" é um extrato bancário. Retire-o de "+campo+" e anexe em Extratos bancários.");
+      }
+    } finally { await pdf.destroy(); }
+  }
+}
+function indisponibilidadeDocumento(e){
+  const mensagem=String(e.message||"");
+  if(/\b429\b|RESOURCE_EXHAUSTED/i.test(mensagem)) return "O serviço de leitura atingiu o limite de uso. Tente anexar o documento novamente mais tarde.";
+  if(/\b503\b|UNAVAILABLE|tempo de resposta esgotado/i.test(mensagem)) return "O serviço de leitura está temporariamente indisponível. Tente novamente.";
+  if(/\b404\b|NOT_FOUND/i.test(mensagem)) return "O serviço de leitura não encontrou um modelo disponível. Confira a configuração dos modelos de IA.";
+  return "";
+}
 async function lerIdentificacao(arquivos,referencia) {
   const dados={},falhas=[];
-  for(const f of arquivos) {
+  let indisponivel=false;
+  arquivosLoop: for(const f of arquivos) {
     const pdf=await abrirPDF(f);
     try {
       for(let n=1;n<=(pdf?.numPages||1);n++) {
         avisar("Lendo "+f.name+" · página "+n);
         let parte;
         try { parte=await api("documento",await pagina(f,pdf,n,true),referencia); }
-        catch(e) { if(acesso(e)) throw e; falhas.push(f.name+", pág. "+n+": "+e.message); continue; }
+        catch(e) { if(acesso(e)) throw e; const motivo=indisponibilidadeDocumento(e); if(motivo){falhas.push(motivo);indisponivel=true;break arquivosLoop;} if(!falhas.length) falhas.push("Algumas páginas não puderam ser lidas. Confira os campos extraídos."); continue; }
         for(const campo of campos) {
           const valor=campo==="cpf"?cpfLimpo(parte[campo]):String(parte[campo]||"").trim();
           if(!valor) continue;
@@ -385,11 +457,12 @@ async function lerIdentificacao(arquivos,referencia) {
       }
     } finally { await pdf?.destroy(); }
   }
-  return {dados,falhas};
+  return {dados,falhas,indisponivel};
 }
 async function lerDocumento() {
   const arquivos=Array.from(el("documento").files);
-  const {dados,falhas}=await lerIdentificacao(arquivos,{});
+  await validarAnexosDeIdentificacao(arquivos,"RG ou CNH");
+  const {dados,falhas,indisponivel}=await lerIdentificacao(arquivos,{});
   const candidatos=new Set();
   if(cpfValido(cpfLimpo(dados.cpf))) candidatos.add(cpfLimpo(dados.cpf));
   for(const arquivo of arquivos){
@@ -405,9 +478,9 @@ async function lerDocumento() {
       }
     } finally { await pdf.destroy(); }
   }
-  if(!candidatos.size){
+  if(!candidatos.size&&!indisponivel){
     avisar("Relendo o CPF no documento...");
-    for(const arquivo of arquivos){
+    buscaCpf: for(const arquivo of arquivos){
       const pdf=await abrirPDF(arquivo);
       try{
         for(let n=1;n<=(pdf?.numPages||1);n++){
@@ -417,7 +490,7 @@ async function lerDocumento() {
             });
             const cpf=cpfLimpo(leitura.cpf);
             if(cpfValido(cpf)&&(!leitura.titular||!dados.titular||normal(leitura.titular)===normal(dados.titular))) candidatos.add(cpf);
-          } catch(e){ if(acesso(e)) throw e; }
+          } catch(e){ if(acesso(e)) throw e; const motivo=indisponibilidadeDocumento(e); if(motivo){falhas.push(motivo);break buscaCpf;} }
         }
       }finally{await pdf?.destroy();}
     }
@@ -437,7 +510,9 @@ function confirmarDocumento() {
   avisar("Documento identificado. Anexe os extratos.");
 }
 async function lerCertidao() {
-  const {dados,falhas}=await lerIdentificacao([el("certidao").files[0]],pessoa);
+  const arquivos=Array.from(el("certidao").files);
+  await validarAnexosDeIdentificacao(arquivos,"Certidão de casamento");
+  const {dados,falhas}=await lerIdentificacao(arquivos,pessoa);
   if(normal(dados.titular)!==normal(pessoa.titular)||diverge(pessoa.cpf,dados.cpf)) {
     throw Error(falhas[0]||"A identificação da certidão diverge do documento confirmado.");
   }
@@ -1150,7 +1225,7 @@ async function atualizarCertidao(){
   if(!pessoa){nota.textContent="A certidão será lida após identificar o titular do RG ou CNH.";return;}
   familiaDoRG=Object.fromEntries(familiares.map(c=>[c,el(c).value]));
   try {await lerCertidao();certidaoAplicada=true;nota.textContent=el("status").textContent;}
-  catch(e){nota.textContent="Certidão pendente · "+e.message;}
+  catch(e){nota.textContent=e.message;avisar("Confira o campo Certidão de casamento.");}
 }
 async function usarIdentificacao(){
   confirmarDocumento();
