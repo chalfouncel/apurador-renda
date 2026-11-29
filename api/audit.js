@@ -115,8 +115,16 @@ function interpretar(nome, bruto, operacao) {
   }
 
   if (operacao === "comprovante") {
+    if (dados && typeof dados === "object" && !Array.isArray(dados)) {
+      // Páginas de continuação podem trazer identificação ausente ou CPF numérico.
+      if (dados.titular == null) dados.titular = dados.beneficiario ?? "";
+      if (dados.cpf == null) dados.cpf = "";
+      if (Number.isSafeInteger(dados.cpf) && dados.cpf >= 10000000000 && dados.cpf <= 99999999999) dados.cpf = String(dados.cpf);
+      if (Array.isArray(dados.pagamentos) && dados.itens == null) dados.itens = dados.pagamentos;
+      if (dados.completa === "true" || dados.completa === "false") dados.completa = dados.completa === "true";
+    }
     if (typeof dados?.completa !== "boolean" || !Array.isArray(dados.itens) || typeof dados.titular !== "string" || typeof dados.cpf !== "string") {
-      throw Error(nome+": retorno de comprovante inválido.");
+      throw Object.assign(Error(nome+": retorno de comprovante inválido."), { formatoComprovante: true });
     }
   } else if (operacao === "pagina") {
     if (typeof dados?.completa !== "boolean" ||
@@ -217,7 +225,22 @@ async function usarTexto(pedido, operacao, prazo) {
         })
       });
 
-      const resultado = interpretar(nome, dados.choices?.[0]?.message?.content, operacao);
+      let resultado;
+      try { resultado = interpretar(nome, dados.choices?.[0]?.message?.content, operacao); }
+      catch (erro) {
+        const tempoRestante = Math.min(12000, prazo - Date.now());
+        if (!erro.formatoComprovante || tempoRestante < 1500) throw erro;
+        const corrigido = await consultar(nome, url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + chave },
+          signal: AbortSignal.timeout(tempoRestante),
+          body: JSON.stringify({ model, temperature: 0, response_format: { type: "json_object" }, messages: [
+            { role: "system", content: "Retorne um único objeto JSON com os campos completa (boolean), tipo (folha, beneficio ou capa), titular (string), cpf (string) e itens (array). Se um dado de identificação estiver ausente, use string vazia. Siga o formato de cada item indicado a seguir." },
+            { role: "user", content: pedido }
+          ] })
+        });
+        resultado = interpretar(nome, corrigido.choices?.[0]?.message?.content, operacao);
+      }
       if ((operacao === "pagina" || operacao === "comprovante") && !resultado.completa) {
         incompleta ||= resultado;
         continue;
