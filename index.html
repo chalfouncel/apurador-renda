@@ -133,6 +133,7 @@ input,select{min-width:0}
 </style>
 </head>
 <body>
+<dialog id="erroExtrato" aria-labelledby="tituloErroExtrato" style="position:fixed;inset:0;margin:auto;width:min(24rem,86vw);border:0;border-radius:12px;padding:1.5rem"><h2 id="tituloErroExtrato">Verifique o arquivo</h2><p id="motivoExtrato"></p><form method="dialog"><button>Entendi</button></form></dialog>
 
 <main id="entrada">
   <section class="auth-box"><img class="login-logo" src="./logo.png" alt="M&amp;IC"><h2>Apurador de Renda</h2><p>Acesse com seu e-mail e senha para prosseguir</p>
@@ -171,9 +172,8 @@ input,select{min-width:0}
     </div>
   </section>
   <section class="card" id="secaoExtratos">
-    <h2>Extratos e comprovantes de renda</h2><p id="referencia"></p>
+    <h2>Extratos bancários</h2><p id="referencia"></p>
     <label class="file-dropzone"><strong>Anexar extratos bancários (PDF ou imagem)</strong><input id="extratos" type="file" multiple accept="application/pdf,image/*"></label>
-    <label class="file-dropzone"><strong>Anexar holerites ou comprovantes de benefício (opcional)</strong><input id="comprovantes" type="file" multiple accept="application/pdf,image/*"></label>
     <div class="acoes"><button class="btn btn-next" id="conferir" type="button">Conferir titularidade</button></div>
     <div id="grupos"></div>
   </section>
@@ -223,7 +223,7 @@ function diverge(a,b) {
   return Boolean(a&&b&&[...a].some((d,i)=>d!=="*"&&b[i]!=="*"&&d!==b[i]));
 }
 function arquivosDeRenda(){
-  return [...el("extratos").files,...(el("comprovantes").files||[])];
+  return [...el("extratos").files];
 }
 function controles() {
   for(const campo of document.querySelectorAll("input,select,button")) campo.disabled=ocupado;
@@ -548,9 +548,11 @@ async function identificarExtrato(f) {
       const titular=capa.match(/(?:^|\n)\s*Nome\s*:\s*([^\r\n]+)/i)?.[1]?.trim()||"";
       return {f,tipo,nome:titular,cpfs:[],conta:"",origem:"cabeçalho do Bradesco"};
     }
-    if(tipo==="inss"||tipo==="informativo")return {f,tipo,comprovante:true};
-    if ([...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)) {
-      return {f,comprovante:true};
+    if(tipo==="inss"||tipo==="informativo"||(!tipo&&sinalComprovante(capa)))throw Error("Este documento não é um extrato bancário.");
+    if(tipo!=="extrato"){
+      const dados=await api("tipoExtrato",capa.trim().length>=80?{texto:capa.slice(0,65000)}:await pagina(f,pdf,1,true));
+      if(dados.tipo==="outro")throw Error("Este documento não é um extrato bancário.");
+      if(dados.tipo!=="extrato")throw Error("Não foi possível identificar o tipo do documento.");
     }
     const nome=saudacaoSantander(capa);
     if(nome) {
@@ -559,7 +561,8 @@ async function identificarExtrato(f) {
       return {f,nome,cpfs,conta:contaSantander(capa+"\n"+segunda),origem:"saudação do banco"};
     }
     const cabecalho=capa.split(/(?:^|\n)\s*(?:lançamentos|movimentações|detalhe dos movimentos)\b/i)[0];
-    const cpfs=[...cabecalho.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
+    const cabCPF=cabecalho.replace(/(\bCPF\s*[:\-]?\s*)0+(\d{11})(?!\d)/gi,"$1$2");
+    const cpfs=[...cabCPF.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
     if(cpfs.includes(pessoa.cpf) && !cpfs.some(c=>diverge(pessoa.cpf,c)) &&
       cabecalho.split("\n").some(l=>normal(l)===normal(pessoa.titular)))
       return {f,nome:pessoa.titular,cpfs,conta:"",origem:"cabeçalho do extrato"};
@@ -622,7 +625,12 @@ async function conferirExtratos() {
     let r=identificacoes.get(i);
     if(!r) {
       try { r=await identificarExtrato(f); identificacoes.set(i,r); }
-      catch(e) { if(acesso(e)) throw e; r={f,nome:"",cpfs:[],conta:"",falha:e.message}; }
+      catch(e) { if(acesso(e)) throw e;
+        const mensagem=f.name+" — "+e.message+" Anexe um extrato bancário em PDF ou imagem.";
+        el("motivoExtrato").textContent=mensagem;
+        el("erroExtrato").showModal();
+        throw Error(mensagem);
+       }
     }
     if(r.comprovante) continue;
     const chave=r.conta?"santander|"+r.conta:"arquivo|"+i;
@@ -928,6 +936,8 @@ function tipoLocalDeRenda(texto){
   if(/\bINSS INSTITUTO NACIONAL DO SEGURO SOCIAL\b/.test(t) && /\bHISTORICO DE CREDITOS\b/.test(t))return "inss";
   if(/\bTERMO DE COMPROMISSO DE ESTAGIO\b/.test(t) ||
     (/\bUNIVERSIDADE DO ESTADO DO RIO DE JANEIRO\b/.test(t) && /\bSITUACAO DA MATRICULA\b/.test(t)))return "informativo";
+  if(/\bEXTRATO (?:DE )?(?:CONTA CORRENTE|BANCARIO|POUPANCA)\b/.test(t) ||
+    (/\bSALDO\b/.test(t) && /\bDATA\b/.test(t) && /\b(?:LANCAMENTOS|MOVIMENTACOES|DETALHE DOS MOVIMENTOS)\b/.test(t)))return "extrato";
   return "";
 }
 
@@ -1149,7 +1159,7 @@ async function apurar() {
   const referencia={...pessoa};
   for(const campo of familiares) referencia[campo]=el(campo).value.trim();
   limparResultado();
-  const arquivos=arquivosDeRenda(),processados=[],comprovantes=[];
+  const arquivos=arquivosDeRenda(),processados=[];
   for(const [i,f] of arquivos.entries()) {
     const pdf=await abrirPDF(f),paginas=[],totais=[];
 
@@ -1158,23 +1168,6 @@ async function apurar() {
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
       const tipoIdentificado=identificacoes.get(i);
       const tipo=tipoLocalDeRenda(capa)||tipoIdentificado?.tipo;
-      if(tipo==="informativo"){
-        comprovantes.push({nome:f.name,quantidade:total,itens:[],nota:"Documento complementar, sem registro de pagamento."});
-        continue;
-      }
-      if(tipo==="inss"){
-        const itens=[];
-        for(let n=1;n<=total;n++){
-          const texto=n===1?capa:(await pagina(f,pdf,n)).texto;
-          const leitura=lerHistoricoINSS(texto);
-          if(leitura.cpf!==referencia.cpf || (leitura.titular&&normal(leitura.titular)!==normal(referencia.titular)))
-            throw Error(f.name+" · Beneficiário do INSS divergente ou ilegível na página "+n+".");
-          itens.push(...leitura.itens.map(item=>({...item,origem:f.name+" · pág. "+n})));
-        }
-        if(!itens.length)throw Error(f.name+" · Nenhuma competência do INSS localizada.");
-        comprovantes.push({nome:f.name,quantidade:total,itens});
-        continue;
-      }
       if(tipo==="bradesco"){
         for(let n=1;n<=total;n++){
           const l=lerBradesco(await itensDaPagina(pdf,n),referencia);
@@ -1182,10 +1175,6 @@ async function apurar() {
         }
         const entradas=paginas.some(p=>p.entradasBradesco===null)?null:paginas.reduce((s,p)=>somaExata(s,p.entradasBradesco),0);
         processados.push({nome:f.name,paginas,entradas,motivo:entradas===null?"total de créditos ausente em alguma página":""});
-        continue;
-      }
-      if(tipoIdentificado?.comprovante || [...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)){
-        comprovantes.push(await lerComprovante(f,pdf,total,referencia));
         continue;
       }
       const tabular=/ID\s+da\s+opera[çc][aã]o/i.test(capa)&&/detalhe\s+dos\s+movimentos/i.test(capa);
@@ -1244,7 +1233,7 @@ async function apurar() {
       ids.add(id);
     }
   }
-  relatorio={...incluirComprovantes(consolidar(processados,referencia),comprovantes,referencia),referencia,finalidade,temComprovantes:comprovantes.length>0,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:!processados.length||processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
+  relatorio={...consolidar(processados,referencia),referencia,finalidade,temComprovantes:false,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:!processados.length||processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
   mostrarResultado();
   avisar("Leitura concluída. O período foi identificado nos documentos.");
 }
@@ -1571,7 +1560,7 @@ for(const id of ["titular","cpf"]) el(id).addEventListener("change",()=>{
   void executar(usarIdentificacao);
 });
 el("certidao").addEventListener("change",()=>executar(atualizarCertidao));
-for(const campo of ["extratos","comprovantes"]) el(campo).addEventListener("change",()=>{
+el("extratos").addEventListener("change",()=>{
   limparExtratos();controles();
   if(pessoa&&arquivosDeRenda().length) void executar(conferirExtratos);
   else avisar("Anexe o RG ou a CNH e os extratos.");
