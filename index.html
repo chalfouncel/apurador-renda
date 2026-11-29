@@ -171,15 +171,16 @@ input,select{min-width:0}
     </div>
   </section>
   <section class="card" id="secaoExtratos">
-    <h2>Extratos bancários</h2><p id="referencia"></p>
+    <h2>Extratos e comprovantes de renda</h2><p id="referencia"></p>
     <label class="file-dropzone"><strong>Anexar extratos bancários (PDF ou imagem)</strong><input id="extratos" type="file" multiple accept="application/pdf,image/*"></label>
+    <label class="file-dropzone"><strong>Anexar holerites ou comprovantes de benefício (opcional)</strong><input id="comprovantes" type="file" multiple accept="application/pdf,image/*"></label>
     <div class="acoes"><button class="btn btn-next" id="conferir" type="button">Conferir titularidade</button></div>
     <div id="grupos"></div>
   </section>
   <section class="card" id="secaoApuracao" hidden>
     <h2>Apuração</h2>
     <label>Finalidade <select id="finalidade"><option value="">Selecione</option><option value="aluguel">Aluguel</option><option value="financiamento">Financiamento</option></select></label>
-    <div class="acoes"><button class="btn btn-primary" id="apurar" type="button">Ler extratos e apurar renda</button></div>
+    <div class="acoes"><button class="btn btn-primary" id="apurar" type="button">Ler arquivos e apurar renda</button></div>
   </section>
   <section class="card" id="revisao" hidden>
     <h2>Período encontrado e resultado</h2>
@@ -221,12 +222,15 @@ function diverge(a,b) {
   a=cpfLimpo(a); b=cpfLimpo(b);
   return Boolean(a&&b&&[...a].some((d,i)=>d!=="*"&&b[i]!=="*"&&d!==b[i]));
 }
+function arquivosDeRenda(){
+  return [...el("extratos").files,...(el("comprovantes").files||[])];
+}
 function controles() {
   for(const campo of document.querySelectorAll("input,select,button")) campo.disabled=ocupado;
-  el("conferir").hidden=liberado||!pessoa||!el("extratos").files.length;
-  el("conferir").disabled=ocupado||!pessoa||!el("extratos").files.length;
+  el("conferir").hidden=liberado||!pessoa||!arquivosDeRenda().length;
+  el("conferir").disabled=ocupado||!pessoa||!arquivosDeRenda().length;
   el("apurar").disabled=ocupado||!liberado;
-  const emitir=relatorio&&relatorio.banco!==null&&relatorio.linhas.every(t=>t.status!=="REVISAR");
+  const emitir=relatorio&&relatorio.linhas.every(t=>t.status!=="REVISAR");
   el("baixar").disabled=el("compartilhar").disabled=ocupado||!emitir;
 }
 async function executar(acao) {
@@ -539,13 +543,27 @@ async function identificarExtrato(f) {
   const pdf=await abrirPDF(f);
   try {
     const capa=pdf?(await pagina(f,pdf,1)).texto:"";
+    if ([...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)) {
+      return {f,comprovante:true};
+    }
     const nome=saudacaoSantander(capa);
     if(nome) {
       const segunda=pdf.numPages>1?(await pagina(f,pdf,2)).texto:"";
       const cpfs=[...capa.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
       return {f,nome,cpfs,conta:contaSantander(capa+"\n"+segunda),origem:"saudação do banco"};
     }
-    const j=await api("titular",await pagina(f,pdf,1,true),pessoa);
+    const cabecalho=capa.split(/(?:^|\n)\s*(?:lançamentos|movimentações|detalhe dos movimentos)\b/i)[0];
+    const cpfs=[...cabecalho.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
+    if(cpfs.includes(pessoa.cpf) && !cpfs.some(c=>diverge(pessoa.cpf,c)) &&
+      cabecalho.split("\n").some(l=>normal(l)===normal(pessoa.titular)))
+      return {f,nome:pessoa.titular,cpfs,conta:"",origem:"cabeçalho do extrato"};
+    let j;
+    if(capa.length>=60 && capa.length<=65000){
+      try {j=await api("titular",{texto:capa},pessoa);}
+      catch(e){if(acesso(e))throw e;}
+    }
+    if(!j || (!normal(j.titular).includes(" ") && cpfLimpo(j.cpf)!==pessoa.cpf))
+      j=await api("titular",await pagina(f,pdf,1,true),pessoa);
     return {f,nome:String(j.titular||""),cpfs:[cpfLimpo(j.cpf)].filter(Boolean),conta:"",origem:"identificação do extrato"};
   } finally { await pdf?.destroy(); }
 }
@@ -592,7 +610,7 @@ function mostrarGrupos() {
 async function conferirExtratos() {
   liberado=false; grupos=[]; el("grupos").replaceChildren();
   el("secaoApuracao").hidden=true; limparResultado();
-  const arquivos=Array.from(el("extratos").files), porConta=new Map();
+  const arquivos=arquivosDeRenda(), porConta=new Map();
   for(const [i,f] of arquivos.entries()) {
     avisar("Conferindo extrato "+(i+1)+"/"+arquivos.length+" · "+f.name);
     let r=identificacoes.get(i);
@@ -600,6 +618,7 @@ async function conferirExtratos() {
       try { r=await identificarExtrato(f); identificacoes.set(i,r); }
       catch(e) { if(acesso(e)) throw e; r={f,nome:"",cpfs:[],conta:"",falha:e.message}; }
     }
+    if(r.comprovante) continue;
     const chave=r.conta?"santander|"+r.conta:"arquivo|"+i;
     if(!porConta.has(chave)) porConta.set(chave,{conta:r.conta,registros:[]});
     porConta.get(chave).registros.push(r);
@@ -627,7 +646,7 @@ async function analisarPagina(f,pdf,n,referencia) {
   try { return validarPagina(await api("pagina",await pagina(f,pdf,n,true),referencia)); }
   catch(e) { if(acesso(e)||!erroTexto) throw e; throw Error("Texto: "+erroTexto.message+" Imagem: "+e.message); }
 }
-function consolidar(arquivos) {
+function consolidar(arquivos,referencia) {
   const meses=new Set(),linhas=[],coincidencias=new Map(),porArquivo=[];
   for(const a of arquivos) {
     const identificados=new Set(),periodos=new Set();
@@ -637,10 +656,12 @@ function consolidar(arquivos) {
       for(const t of p.transacoes) {
         identificados.add(t.data.slice(0,7));
         const linha={...t,origem:p.origem,motivo:String(t.motivo||"")}; linhas.push(linha);
-        const remetente=normal(t.remetente||t.pagador||t.origem_pagador||"");
-        const familia=[pessoa?.titular,...familiares.map(c=>el(c).value)].map(normal).filter(Boolean);
-        if(remetente&&familia.includes(remetente)){
-          linha.status="REJEITADO";linha.motivo="Transferência do titular ou familiar excluído.";
+        const remetente=normal(remetenteDoCredito(t));
+        const exclusao=origemExcluida(t,referencia);
+        if(exclusao){
+          linha.status="REJEITADO";linha.motivo=exclusao;
+        }else if(linha.status!=="REJEITADO" && remetenteIncompleto(t,referencia)){
+          linha.status="REVISAR";linha.motivo="Nome incompleto compatível com titular ou familiar excluído.";
         }
         const id=String(t.id_bancario||"").trim();
         const chaves=[id?"id:"+t.data+"|"+t.centavos+"|"+id:"descr:"+t.data+"|"+t.centavos+"|"+t.descricao.trim().toUpperCase()+"|"+remetente];
@@ -653,7 +674,7 @@ function consolidar(arquivos) {
     for(const mes of identificados) meses.add(mes);
     porArquivo.push({nome:a.nome,quantidade:a.paginas.length,meses:[...identificados].sort(),periodos:[...periodos]});
   }
-  if(!meses.size) throw Error("Nenhum período bancário foi identificado.");
+  if(!meses.size) return {meses:[],lacunas:[],linhas,porArquivo};
   for(const iguais of coincidencias.values()) {
     if(iguais.length<2) continue;
     if(iguais[0].id_bancario){
@@ -701,6 +722,35 @@ function somaExata(a,b){
   const resultado=a+b;
   if(!Number.isSafeInteger(resultado)) throw Error("Soma fora da faixa segura.");
   return resultado;
+}
+function remetenteDoCredito(t){
+  const informado=String(t.remetente||t.pagador||t.origem_pagador||"").trim();
+  if(informado)return informado;
+  const descr=String(t.descricao||"").trim();
+  return descr.match(/^(?:pix (?:recebido|cr[eé]dito)|transfer[eê]ncia (?:recebida pelo pix|recebida via pix|recebida)|(?:ted|doc) recebid[ao])\s*[:–-]?\s+(?:de\s*[:–-]?\s+)?(.+)$/i)?.[1]||"";
+}
+function origemExcluida(t,ref){
+  const nome=normal(remetenteDoCredito(t).split(/\s+[·•-]\s+|[•*]/)[0]);
+  const excluidos=[[ref.titular,"Titular"],[ref.pai,"Pai"],[ref.mae,"Mãe"],[ref.conjuge,"Cônjuge"]];
+  const identificado=excluidos.find(([pessoa])=>nome&&nome===normal(pessoa));
+  if(identificado)return identificado[1]+" identificado como origem do crédito.";
+  if(t.comprovante)return "";
+
+  const descr=normal(t.descricao);
+  if(/^(?:RESGATE|RENDIMENTO|RENDIMENTOS|JUROS (?:CREDITADOS|DE APLICACAO|SOBRE SALDO)|CREDITO DE RENDIMENTOS?|CREDITO DE JUROS|DINHEIRO RETIRADO|SALDO (?:ANTERIOR|INICIAL|TRANSPORTADO)|ESTORNO|DEVOLUCAO|REEMBOLSO|PIX DEVOLVIDO|DEPOSITO DO VALOR SOLICITADO EMPRESTIMOS|CREDITO DE EMPRESTIMO)\b/.test(descr))
+    return "Movimentação própria, rendimento financeiro ou devolução.";
+  if(/^(?:PIX|TRANSFERENCIA|TED|DOC|CREDITO)(?: (?:RECEBID[OA]|ENTRE|DE|PARA|MESMO|MESMA|DA|DO))* (?:MESMA TITULARIDADE|MESMO TITULAR|PROPRIA TITULARIDADE|CONTAS? PROPRIAS?)\b/.test(descr))
+    return "Transferência entre contas do titular.";
+  return "";
+}
+function remetenteIncompleto(t,ref){
+  const bruto=remetenteDoCredito(t);
+  const nome=normal(bruto.split(/\s+[·•-]\s+|[•*]/)[0]);
+  if(!nome)return false;
+  return [ref.titular,ref.pai,ref.mae,ref.conjuge].some(p=>{
+    const completo=normal(p);
+    return completo!==nome && completo.startsWith(nome+" ");
+  });
 }
 function classificarCredito(descricao,ref){
   const d=normal(descricao);
@@ -866,6 +916,115 @@ function conferirArquivo(nome,paginas,totais,saldoInicial,saldoFinal){
   return {entradas:null,motivo:totais.length?"subtotais sem cobertura mensal completa":"total de entradas não localizado no texto e sem saldos conciliáveis"};
 }
 
+function sinalComprovante(texto){
+  const t=normal(texto);
+  return /\b(?:HOLERITE|CONTRACHEQUE|HISTORICO DE CREDITOS|DEMONSTRATIVO DE PAGAMENTO|RECIBO DE PAGAMENTO DE SALARIO|EXTRATO DE PAGAMENTO DE BENEFICIO|COMPROVANTE DE RENDA)\b/.test(t)
+    || /\bCOMPET INICIAL\b.*\bCOMPET FINAL\b/.test(t);
+}
+
+function validarComprovante(dados,texto){
+  if(dados?.completa!==true || !["folha","beneficio","capa"].includes(dados.tipo) || !Array.isArray(dados.itens))
+    throw Error("Comprovante ilegível ou sem renda por competência identificável.");
+  if(dados.tipo==="capa" && dados.itens.length) throw Error("Resumo sem comprovante de pagamento individual.");
+  const limparEvidencia=valor=>String(valor).normalize("NFD").replace(/[\u0300-\u036f]/g,"").toUpperCase().replace(/[^A-Z0-9]+/g," ").trim();
+  const textoNormal=limparEvidencia(texto);
+  const mesesExtenso=["JANEIRO","FEVEREIRO","MARCO","ABRIL","MAIO","JUNHO","JULHO","AGOSTO","SETEMBRO","OUTUBRO","NOVEMBRO","DEZEMBRO"];
+  const dinheiro=new Set([...texto.matchAll(/(?:^|[^\d.,])(\d[\d.]*,\d{2})(?!\d)/g)].map(m=>centavosBR(m[1])));
+  for(const item of dados.itens){
+    const competencia=String(item.competencia||"");
+    const mes=competencia.slice(5),ano=competencia.slice(0,4);
+    const porNome=mesesExtenso[Number(mes)-1]||"";
+    const evidenciaNormal=limparEvidencia(item.evidencia||"");
+    const dataNaFonte=new RegExp("(?:^| )(?:"+mes+" "+ano+"|"+ano+" "+mes+"|"+porNome+" (?:DE )?"+ano+"|"+porNome.slice(0,3)+" "+ano+")(?: |$)").test(evidenciaNormal);
+    const fonte=String(item.fonte||"").trim();
+    const referencia=String(item.evidencia||"").trim();
+    const valor=centavosBR(String(item.valor||""));
+    if(!mesValido.test(competencia)||!fonte||!referencia||valor<0||typeof item.eventual!=="boolean"
+      || (texto && (!dinheiro.has(valor)||!evidenciaNormal||!textoNormal.includes(evidenciaNormal)))){
+      throw Error("Valor, pagador ou competência sem evidência legível no comprovante.");
+    }
+    // Datas por extenso podem constar na própria linha de evidência.
+    if(!dataNaFonte) throw Error("Competência sem mês e ano identificáveis.");
+  }
+  return dados;
+}
+
+async function lerComprovante(f,pdf,total,referencia){
+  const itens=[],nomes=new Set(),cpfs=new Set();
+  for(let n=1;n<=total;n++){
+    const origem=f.name+" · pág. "+n;
+    avisar("Lendo comprovante "+origem);
+    const chave=JSON.stringify(["comprovante",f.name,f.size,f.lastModified,n,referencia]);
+    let resultado=leituras.get(chave);
+    if(!resultado){
+      let falhaTexto;
+      const leitura=await pagina(f,pdf,n);
+      if(pdf && leitura.texto.length>=60 && leitura.texto.length<=65000){
+        try {resultado=validarComprovante(await api("comprovante",leitura,referencia),leitura.texto);}
+        catch(e){if(acesso(e))throw e;falhaTexto=e;}
+      }
+      if(!resultado){
+        try {
+          const imagem=pdf?await pagina(f,pdf,n,true):leitura;
+          resultado=validarComprovante(await api("comprovante",imagem,referencia),"");
+        }catch(e){throw Error(origem+" · "+(falhaTexto?.message||e.message));}
+      }
+      leituras.set(chave,resultado);
+    }
+    if(normal(resultado.titular)) nomes.add(normal(resultado.titular));
+    if(cpfLimpo(resultado.cpf)) cpfs.add(cpfLimpo(resultado.cpf));
+    for(const i of resultado.itens) itens.push({...i,origem});
+  }
+  const nome=normal(referencia.titular);
+  if([...cpfs].some(c=>diverge(referencia.cpf,c)) || [...nomes].some(n=>n!==nome && !nome.startsWith(n+" ")))
+    throw Error(f.name+" · O beneficiário no comprovante diverge do documento.");
+  if(itens.length && !nomes.has(nome) && !cpfs.has(referencia.cpf))
+    throw Error(f.name+" · Titular do comprovante não identificado. Anexe o documento completo com nome ou CPF.");
+  return {nome:f.name,quantidade:total,itens};
+}
+
+function incluirComprovantes(base,comprovantes,referencia={}){
+  const identificados=new Map(), valoresRegulares=new Map(), mesesComprovados=new Set(), mesesDosDocumentos=new Set(), porArquivo=[...base.porArquivo];
+  for(const a of comprovantes){
+    const meses=new Set();
+    for(const i of a.itens){
+      const centavos=centavosBR(i.valor);
+      const exclusao=origemExcluida({pagador:i.fonte,comprovante:true},referencia);
+      const chave=JSON.stringify([i.competencia,normal(i.fonte),i.eventual, i.eventual?centavos:null]);
+      if(!i.eventual && valoresRegulares.has(chave) && valoresRegulares.get(chave)!==centavos) throw Error("Valores líquidos diferentes para "+i.fonte+" em "+mesBR(i.competencia)+". Confira os comprovantes.");
+      if(!i.eventual)valoresRegulares.set(chave,centavos);
+      const anterior=identificados.get(chave);
+      if(anterior){
+        if(anterior.centavos!==centavos) throw Error("Valores líquidos diferentes para "+i.fonte+" em "+mesBR(i.competencia)+". Confira os comprovantes.");
+        continue;
+      }
+      meses.add(i.competencia);
+      if(!i.eventual) mesesDosDocumentos.add(i.competencia);
+      if(!i.eventual&&!exclusao) mesesComprovados.add(i.competencia);
+      if(centavos>0) identificados.set(chave,{data:i.competencia+"-01",centavos,descricao:i.fonte,origem:i.origem,
+        status:i.eventual||exclusao?"REJEITADO":"CONSIDERADO",motivo:exclusao||(i.eventual?"Verba eventual.":"Valor líquido impresso."),comprovante:true});
+    }
+    porArquivo.push({nome:a.nome,quantidade:a.quantidade,meses:[...meses].sort(),periodos:[]});
+  }
+  // Na mesma competência, o comprovante tem prioridade para não somar a renda duas vezes.
+  for(const t of base.linhas){
+    if(t.status!=="REJEITADO" && mesesComprovados.has(t.data.slice(0,7))){
+      t.status="REJEITADO";t.motivo="Competência apurada pelo comprovante. Crédito bancário fora da soma.";
+    }
+  }
+  const meses=[...new Set([...base.meses,...mesesDosDocumentos])].sort(),lacunas=[];
+  if(!meses.length)throw Error("Nenhuma competência com renda ou extrato identificado.");
+  let [ano,mes]=meses[0].split("-").map(Number);
+  while(true){
+    if(++mes===13){ano++;mes=1;}
+    const chave=ano+"-"+String(mes).padStart(2,"0");
+    if(chave>=meses.at(-1))break;
+    if(!meses.includes(chave))lacunas.push(chave);
+  }
+  const linhas=[...base.linhas,...identificados.values()].sort((a,b)=>a.data.localeCompare(b.data));
+  return {meses,lacunas,linhas,porArquivo};
+}
+
 async function apurar() {
   await api("acesso",{});
   if(!pessoa||!liberado) throw Error("Confirme o documento e os extratos.");
@@ -874,13 +1033,18 @@ async function apurar() {
   const referencia={...pessoa};
   for(const campo of familiares) referencia[campo]=el(campo).value.trim();
   limparResultado();
-  const arquivos=Array.from(el("extratos").files),processados=[];
+  const arquivos=arquivosDeRenda(),processados=[],comprovantes=[];
   for(const [i,f] of arquivos.entries()) {
     const pdf=await abrirPDF(f),paginas=[],totais=[];
 
     try {
       const total=pdf?.numPages||1;
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
+      const tipo=identificacoes.get(i);
+      if(tipo?.comprovante || [...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)){
+        comprovantes.push(await lerComprovante(f,pdf,total,referencia));
+        continue;
+      }
       const tabular=/ID\s+da\s+opera[çc][aã]o/i.test(capa)&&/detalhe\s+dos\s+movimentos/i.test(capa);
       const itensCapa=pdf&&!tabular?await itensDaPagina(pdf,1):[];
       const cab=cabecalhoSaldos(itensCapa);
@@ -937,20 +1101,20 @@ async function apurar() {
       ids.add(id);
     }
   }
-  relatorio={...consolidar(processados),referencia,finalidade,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
+  relatorio={...incluirComprovantes(consolidar(processados,referencia),comprovantes,referencia),referencia,finalidade,temComprovantes:comprovantes.length>0,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:!processados.length||processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
   mostrarResultado();
-  avisar("Leitura concluída. O período foi identificado a partir dos extratos.");
+  avisar("Leitura concluída. O período foi identificado nos documentos.");
 }
 function celula(tr,texto) {
   const td=document.createElement("td"); td.textContent=texto; tr.append(td); return td;
 }
 function mostrarResultado() {
   const {meses,lacunas,linhas,porArquivo}=relatorio;
-  el("cobertura").textContent=mesBR(meses[0])+" a "+mesBR(meses.at(-1))+" · "+meses.length+" mês(es) documentado(s) · "+linhas.length+" crédito(s)";
+  el("cobertura").textContent=mesBR(meses[0])+" a "+mesBR(meses.at(-1))+" · "+meses.length+" mês(es) documentado(s) · "+linhas.length+" registro(s) de entrada";
   el("coberturaArquivos").replaceChildren(...porArquivo.map(a=>{
     const item=document.createElement("li");
     item.textContent=a.nome+" · "+a.quantidade+" página(s) · "+(a.meses.map(mesBR).join(", ")||"período não identificado")+
-      (a.periodos.length?" · indicação no extrato: "+a.periodos.join(" | "):"");
+      (a.periodos.length?" · indicação no documento: "+a.periodos.join(" | "):"");
     return item;
   }));
   el("lacunas").hidden=!lacunas.length;
@@ -982,14 +1146,22 @@ function calcular() {
     if(t.status==="REJEITADO") { rejeitados=somaExata(rejeitados,t.centavos); continue; }
     const m=t.data.slice(0,7); aceitos=somaExata(aceitos,t.centavos); mensal.set(m,somaExata(mensal.get(m),t.centavos));
   }
-  if(relatorio.banco!==null&&somaExata(somaExata(aceitos,rejeitados),valorPendente)!==relatorio.banco) throw Error("Conciliação divergente. Emissão bloqueada.");
+  if(relatorio.banco!==null){
+    const somaBancaria=relatorio.linhas.filter(t=>!t.comprovante).reduce((total,t)=>somaExata(total,t.centavos),0);
+    if(somaBancaria!==relatorio.banco)throw Error("Conciliação divergente. Emissão bloqueada.");
+  }
   return {mensal,aceitos,rejeitados,pendentes,valorPendente,media:Math.round(aceitos/mensal.size)};
 }
 function atualizarResumo() {
   const r=calcular();
   el("tabelaRevisao").hidden=r.pendentes===0;
   el("pendencias").textContent=r.pendentes?r.pendentes+" lançamento(s) aguardando revisão. Valores parciais.":"Nenhum lançamento pendente de revisão.";
-  el("totais").textContent=(relatorio.banco===null?"Prévia. PDF bloqueado: total bancário não verificável em "+relatorio.semTotal.join(", "):"Entradas no banco "+moeda(relatorio.banco))+" · Pendente "+moeda(r.valorPendente)+" · Considerado "+moeda(r.aceitos)+" · Rejeitado "+moeda(r.rejeitados)+" · Média mensal "+moeda(r.media);
+  const conciliacao=relatorio.banco!==null?"Entradas conferidas com o banco "+moeda(relatorio.banco)+" · ":"";
+  el("totais").textContent=conciliacao+"Pendente "+moeda(r.valorPendente)+" · Considerado "+moeda(r.aceitos)+" · Rejeitado "+moeda(r.rejeitados)+" · Média mensal "+moeda(r.media);
+  const avisos=[];
+  if(relatorio.temComprovantes)avisos.push("Quando há comprovante e extrato no mesmo mês, a apuração usa o comprovante para evitar dupla contagem.");
+  if(relatorio.semTotal.length)avisos.push("Entradas lidas sem conferência independente de saldo ou total bancário: "+relatorio.semTotal.join(", ")+".");
+  el("totais").textContent+=" "+avisos.join(" ");
   controles();
 }
 function formatMoeda(val) { return (Number(val) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
@@ -1033,12 +1205,12 @@ function formatMoeda(val) { return (Number(val) || 0).toLocaleString('pt-BR', { 
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       if(!relatorio) throw Error("Faça a apuração primeiro.");
       const r=calcular();
-      if(relatorio.banco===null) throw Error("Total bancário não verificável. PDF bloqueado.");
+      // Divergências verificadas são bloqueadas na leitura; ausência de total é registrada no PDF.
       if(r.pendentes) throw Error("Resolva os lançamentos pendentes.");
       const resumo={total_entradas_consideradas:r.aceitos/100,total_entradas_descartadas:r.rejeitados/100,quantidade_meses:r.mensal.size,renda_media_mensal:r.media/100};
       const dadosCliente=relatorio.referencia, modoSelecionado=relatorio.finalidade;
       const consolidadoMeses=[...r.mensal].map(([m,c])=>({mes_ano:mesBR(m),somatorio_entradas:c/100}));
-      const transacoesDetalhadas=relatorio.linhas.map(t=>({...t,data:dataBR(t.data),valor:t.centavos/100,mes_ano:mesBR(t.data.slice(0,7))}));
+      const transacoesDetalhadas=relatorio.linhas.map(t=>({...t,data:t.comprovante?"":dataBR(t.data),valor:t.centavos/100,mes_ano:mesBR(t.data.slice(0,7))}));
       const titular = dadosCliente.titular || "Não especificado";
 
       const watermarkBase64 = await carregarLogoTransparente('Marca dagua nova.png', 0.25);
@@ -1075,7 +1247,7 @@ function formatMoeda(val) { return (Number(val) || 0).toLocaleString('pt-BR', { 
 
       doc.autoTable({
         startY: 70, 
-        head: [['Mês / Ano', 'Somatório das Entradas Consideradas']],
+        head: [['Mês / Ano', 'Renda considerada']],
         body: consolidadoMeses.map(m => {
           let mes = m.mes_ano || '';
           if(mes.length === 7 && mes.includes('/20')) mes = mes.replace('/20', '/');
@@ -1108,6 +1280,14 @@ function formatMoeda(val) { return (Number(val) || 0).toLocaleString('pt-BR', { 
       doc.text(`Total Descartado (Filtros): ${formatMoeda(resumo.total_entradas_descartadas)}`, 115, currentY + 7);
       doc.text(`Meses Analisados: ${resumo.quantidade_meses}`, 115, currentY + 13);
 
+      const notas=[];
+      if(relatorio.temComprovantes)notas.push("Na mesma competência, o comprovante tem prioridade sobre o extrato para evitar dupla contagem.");
+      for(const arquivo of relatorio.semTotal)notas.push("Somatório dos lançamentos lidos sem conciliação independente: "+arquivo);
+      if(notas.length){
+        doc.autoTable({startY:currentY+24,body:notas.map(n=>[n]),margin:{top:38,left:11,right:11},
+          styles:{fontSize:7},theme:"plain",didDrawPage:()=>{if(doc.internal.getNumberOfPages()>1)desenharCabecalho();}});
+        currentY=doc.lastAutoTable.finalY-16;
+      }
       if (modoSelecionado === 'financiamento' && transacoesDetalhadas && transacoesDetalhadas.length > 0) {
         currentY = currentY + 24;
         if (currentY > 255) {
@@ -1230,7 +1410,7 @@ async function atualizarCertidao(){
 async function usarIdentificacao(){
   confirmarDocumento();
   await atualizarCertidao();
-  if(el("extratos").files.length) await conferirExtratos();
+  if(arquivosDeRenda().length) await conferirExtratos();
 }
 el("documento").addEventListener("change",()=>{
   limparPessoa();el("notaDocumento").textContent="";certidaoAplicada=false; familiaDoRG={};el("notaCertidao").textContent="";
@@ -1247,9 +1427,9 @@ for(const id of ["titular","cpf"]) el(id).addEventListener("change",()=>{
   void executar(usarIdentificacao);
 });
 el("certidao").addEventListener("change",()=>executar(atualizarCertidao));
-el("extratos").addEventListener("change",()=>{
+for(const campo of ["extratos","comprovantes"]) el(campo).addEventListener("change",()=>{
   limparExtratos();controles();
-  if(pessoa&&el("extratos").files.length) void executar(conferirExtratos);
+  if(pessoa&&arquivosDeRenda().length) void executar(conferirExtratos);
   else avisar("Anexe o RG ou a CNH e os extratos.");
 });
 el("grupos").addEventListener("change",()=>{
