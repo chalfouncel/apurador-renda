@@ -19,6 +19,25 @@ const instrucoes = {
     à pessoa correta. Para dados ausentes ou ilegíveis, use strings vazias.
     Responda só com JSON: {"titular":"","cpf":"","pai":"","mae":"","conjuge":""}.
   `,
+  comprovante: `
+    Leia apenas a página fornecida de um comprovante de renda brasileiro
+    (folha de pagamento, contracheque ou histórico oficial de créditos de benefício).
+    Extraia titular/beneficiário e CPF, nunca CPF de fonte pagadora ou representante.
+    Devolva apenas o valor líquido expresso por competência, uma linha por pagamento
+    normal por fonte pagadora e mês. Não some rubricas. Use eventual=true para
+    pagamentos separados identificados como 13º, adiantamento, abono, estorno ou verba
+    extraordinária. Nunca transforme o período global da capa em competências ou renda.
+    Se a página for capa, aviso ou continuação sem valor líquido, use tipo "capa",
+    completa=true e itens vazios. Se o documento não pertencer a um dos tipos aceitos
+    ou algum valor líquido por competência estiver ilegível, use completa=false.
+    Em fonte, use o nome ou identificador da fonte exatamente como impresso e
+    repita o mesmo identificador dentro do mesmo documento. Em evidencia use uma
+    citação literal curta da linha de competência, com mês e ano quando possível.
+    Não complete valores, CPF, competência ou nomes com informações da referência.
+    Retorne somente JSON: {"completa":true,"tipo":"folha","titular":"","cpf":"",
+    "itens":[{"competencia":"2026-11","fonte":"Empresa","evidencia":"11/2026","valor":"2.200,00","eventual":false}]}.
+    Use tipo "beneficio" para documento de benefício.
+  `,
   pagina: `
     Você recebe propositalmente UMA página de um extrato brasileiro.
     O aplicativo percorre todas as páginas separadamente. A numeração
@@ -45,8 +64,10 @@ const instrucoes = {
     Se ausente, use string vazia.
 
     Classifique cada crédito como CONSIDERADO, REJEITADO ou REVISAR.
-    Rejeite transferências da própria titularidade, de pai, de mãe ou
-    do cônjuge informados, estornos, devoluções, resgates e rendimentos.
+    Rejeite qualquer crédito do titular, pai, mãe ou cônjuge identificados,
+    inclusive Pix, TED e transferências. Rejeite movimentação entre contas próprias,
+    resgates de aplicação, rendimentos financeiros, juros sobre saldo, estornos e devoluções.
+    Retorne o remetente literal em cada crédito, mesmo quando rejeitado. Quando ausente, use "".
     Filho não é motivo de exclusão. Use REVISAR se o remetente ou a
     natureza do crédito for incerta. Use id_bancario somente quando
     houver identificador único explícito, como EndToEndId completo.
@@ -56,7 +77,7 @@ const instrucoes = {
       "completa": true, "observacao": "", "meses": [], "periodo": "",
       "transacoes": [
         {"data":"AAAA-MM-DD","descricao":"","centavos":100,
-         "status":"CONSIDERADO","motivo":"","id_bancario":""}
+         "status":"CONSIDERADO","motivo":"","remetente":"","id_bancario":""}
       ]
     }
   `
@@ -93,7 +114,11 @@ function interpretar(nome, bruto, operacao) {
     throw Error(`${nome}: resposta vazia ou fora do formato JSON.`);
   }
 
-  if (operacao === "pagina") {
+  if (operacao === "comprovante") {
+    if (typeof dados?.completa !== "boolean" || !Array.isArray(dados.itens) || typeof dados.titular !== "string" || typeof dados.cpf !== "string") {
+      throw Error(nome+": retorno de comprovante inválido.");
+    }
+  } else if (operacao === "pagina") {
     if (typeof dados?.completa !== "boolean" ||
         !Array.isArray(dados.meses) || !Array.isArray(dados.transacoes)) {
       throw Error(`${nome}: faltaram os campos da leitura da página.`);
@@ -144,7 +169,7 @@ async function usarGemini(pedido, imagem, operacao, sinal) {
         .map(parte => parte.text).join("");
 
       const resultado = interpretar(nome, texto, operacao);
-      if (operacao === "pagina" && !resultado.completa) {
+      if ((operacao === "pagina" || operacao === "comprovante") && !resultado.completa) {
         incompleta ||= resultado;
         throw Error(`${nome}: a página ficou incompleta.`);
       }
@@ -193,7 +218,7 @@ async function usarTexto(pedido, operacao, prazo) {
       });
 
       const resultado = interpretar(nome, dados.choices?.[0]?.message?.content, operacao);
-      if (operacao === "pagina" && !resultado.completa) {
+      if ((operacao === "pagina" || operacao === "comprovante") && !resultado.completa) {
         incompleta ||= resultado;
         continue;
       }
