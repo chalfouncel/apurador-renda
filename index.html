@@ -543,6 +543,12 @@ async function identificarExtrato(f) {
   const pdf=await abrirPDF(f);
   try {
     const capa=pdf?(await pagina(f,pdf,1)).texto:"";
+    const tipo=tipoLocalDeRenda(capa);
+    if(tipo==="bradesco"){
+      const titular=capa.match(/(?:^|\n)\s*Nome\s*:\s*([^\r\n]+)/i)?.[1]?.trim()||"";
+      return {f,tipo,nome:titular,cpfs:[],conta:"",origem:"cabeçalho do Bradesco"};
+    }
+    if(tipo==="inss"||tipo==="informativo")return {f,tipo,comprovante:true};
     if ([...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)) {
       return {f,comprovante:true};
     }
@@ -916,6 +922,88 @@ function conferirArquivo(nome,paginas,totais,saldoInicial,saldoFinal){
   return {entradas:null,motivo:totais.length?"subtotais sem cobertura mensal completa":"total de entradas não localizado no texto e sem saldos conciliáveis"};
 }
 
+function tipoLocalDeRenda(texto){
+  const t=normal(texto);
+  if(/\bBRADESCO CELULAR\b/.test(t) && /\bDATA HISTORICO DOCTO CREDITO R DEBITO R SALDO R\b/.test(t))return "bradesco";
+  if(/\bINSS INSTITUTO NACIONAL DO SEGURO SOCIAL\b/.test(t) && /\bHISTORICO DE CREDITOS\b/.test(t))return "inss";
+  if(/\bTERMO DE COMPROMISSO DE ESTAGIO\b/.test(t) ||
+    (/\bUNIVERSIDADE DO ESTADO DO RIO DE JANEIRO\b/.test(t) && /\bSITUACAO DA MATRICULA\b/.test(t)))return "informativo";
+  return "";
+}
+
+function lerHistoricoINSS(texto){
+  const linhas=texto.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+  const cpf=cpfLimpo(texto.match(/\bCPF\s*:\s*([\d.\-]+)/i)?.[1]);
+  const titular=linhas.find(l=>/^Nome\s*:/i.test(l))?.replace(/^Nome\s*:\s*/i,"")||"";
+  const inicios=linhas.flatMap((l,i)=>/^(0[1-9]|1[0-2])\/\d{4}\s+R\$/i.test(l)?[i]:[]);
+  const itens=inicios.map((inicio,i)=>{
+    const grupo=linhas.slice(inicio,inicios[i+1]);
+    // A posição em que o PDF.js devolve o texto varia entre o cabeçalho e as rubricas.
+    const m=grupo[0].match(/^(0[1-9]|1[0-2])\/(\d{4})\s+R\$\s*(\d[\d.]*,\d{2})\b/i);
+    if(!m)throw Error("INSS: valor líquido da competência ilegível.");
+    const situacao=grupo.find(l=>/^Pago\b/i.test(l)||/Ocorrência:\s*Pagamento efetivado\b/i.test(l));
+    const ocorrencia=grupo.find(l=>/Ocorrência:/i.test(l));
+    if(!situacao&&!ocorrencia) throw Error("INSS: situação do pagamento ilegível em "+m[1]+"/"+m[2]+".");
+    const pago=Boolean(situacao)&&!grupo.some(l=>/Ocorrência:\s*(?:crédito invalidado|pagamento cancelado|crédito retornado)\b/i.test(l));
+    return {competencia:m[2]+"-"+m[1],valor:m[3],fonte:"INSS",eventual:false,pago};
+  });
+  const temQuadro=/\bCOMPETENCIA PERIODO VALOR LIQUIDO\b/.test(normal(texto));
+  if(temQuadro&&!itens.length)throw Error("INSS: quadro de créditos identificado sem valor líquido legível.");
+  return {titular,cpf,itens};
+}
+
+function lerBradesco(items,referencia){
+  const colunas=items.filter(i=>i.str.trim()).map(i=>({t:i.str.trim(),x:i.transform[4],y:i.transform[5]}));
+  const cab=colunas.find(c=>normal(c.t)==="CREDITO R");
+  const cabY=cab?.y;
+  const rotulo=(nome)=>colunas.find(c=>Math.abs(c.y-cabY)<3&&normal(c.t)===nome)?.x;
+  const xData=rotulo("DATA"),xHist=rotulo("HISTORICO"),xId=rotulo("DOCTO"),xCredito=cab?.x,xDebito=rotulo("DEBITO R"),xSaldo=rotulo("SALDO R");
+  if(!(xData<xHist&&xHist<xId&&xId<xCredito&&xCredito<xDebito&&xDebito<xSaldo))
+    throw Error("Bradesco: colunas de crédito, débito ou saldo ilegíveis.");
+  const total=colunas.find(c=>c.y<cabY&&normal(c.t)==="TOTAL"&&c.x<xHist);
+  const corpo=colunas.filter(c=>c.y<cabY&&(!total||c.y>total.y+4));
+  const ids=corpo.filter(c=>c.x>=xId-12&&c.x<xCredito-10&&/^\d{5,}$/.test(c.t)).sort((a,b)=>b.y-a.y);
+  const datas=corpo.filter(c=>c.x<xHist-8&&/^\d{2}\/\d{2}\/\d{4}$/.test(c.t)).sort((a,b)=>b.y-a.y);
+  const monetario=/^-?(?:\d+|\d{1,3}(?:\.\d{3})+),\d{2}$/;
+  const lerValores=y=>corpo.filter(c=>Math.abs(c.y-y)<3&&c.x>=xCredito-9&&monetario.test(c.t));
+  const saldos=corpo.filter(c=>c.x>=xSaldo-9&&monetario.test(c.t));
+  if(!ids.length || saldos.length!==ids.length)throw Error("Bradesco: quantidade de operações e saldos divergente.");
+  let anterior=null,creditos=0,debitos=0;
+  const transacoes=[],meses=new Set();
+  for(const [i,id] of ids.entries()){
+    const dataBRuta=datas.filter(d=>d.y>=id.y-3).at(-1)?.t;
+    const data=dataBRuta?.split("/").reverse().join("-");
+    const moedas=lerValores(id.y);
+    const valor=moedas.filter(c=>c.x<xSaldo-9);
+    const saldo=moedas.filter(c=>c.x>=xSaldo-9);
+    if(!data||valor.length!==1||saldo.length!==1)throw Error("Bradesco: operação sem data, valor ou saldo verificável.");
+    const centavos=centavosBR(valor[0].t);
+    if(centavos<0)throw Error("Bradesco: valor negativo em coluna de crédito ou débito.");
+    const credito=valor[0].x<xDebito-9;
+    const atual=centavosBR(saldo[0].t);
+    if(anterior!==null&&somaExata(anterior,credito?centavos:-centavos)!==atual)
+      throw Error("Bradesco: saldo diverge após a operação de "+dataBRuta+".");
+    anterior=atual;
+    meses.add(data.slice(0,7));
+    if(credito)creditos=somaExata(creditos,centavos);else debitos=somaExata(debitos,centavos);
+    if(credito&&centavos){
+      const prox=ids[i+1]?.y;
+      const desc=corpo.filter(c=>c.x>=xHist-8&&c.x<xId-12&&c.y<=id.y+9&&c.y>(prox==null?id.y-24:prox+9))
+        .sort((a,b)=>b.y-a.y||a.x-b.x).map(c=>c.t);
+      if(!desc.length)throw Error("Bradesco: crédito sem histórico.");
+      const descricao=desc.join(" ");
+      const ordem=desc.find(s=>/^UG[A-Z0-9/]+$/i.test(s));
+      const estado=/^PAGAMENTO GOVERNO RJ\b/.test(normal(descricao))&&ordem;
+      transacoes.push({data,descricao,centavos,id_bancario:ordem||"",...(estado?{status:"CONSIDERADO",motivo:"Pagamento do Governo RJ identificado pela ordem bancária.",remetente:"Governo do Estado do Rio de Janeiro"}:classificarCredito(descricao,referencia))});
+    }
+  }
+  if(total){
+    const valores=colunas.filter(c=>Math.abs(c.y-total.y)<3&&c.x>=xCredito-9&&monetario.test(c.t)).sort((a,b)=>a.x-b.x);
+    if(valores.length!==3||centavosBR(valores[0].t)!==creditos||centavosBR(valores[1].t)!==debitos||centavosBR(valores[2].t)!==anterior)
+      throw Error("Bradesco: totais de créditos, débitos ou saldo final divergentes.");
+  }
+  return validarPagina({completa:true,meses:[...meses],transacoes,entradasBradesco:total?creditos:null});
+}
 function sinalComprovante(texto){
   const t=normal(texto);
   return /\b(?:HOLERITE|CONTRACHEQUE|HISTORICO DE CREDITOS|DEMONSTRATIVO DE PAGAMENTO|RECIBO DE PAGAMENTO DE SALARIO|EXTRATO DE PAGAMENTO DE BENEFICIO|COMPROVANTE DE RENDA)\b/.test(t)
@@ -949,6 +1037,24 @@ function validarComprovante(dados,texto){
   return dados;
 }
 
+function comprovantePeloTexto(texto){
+  const ler=rotulo=>[...new Set([...texto.matchAll(new RegExp(
+    "(?:^|\\n)[ \\t]*(?:"+rotulo+")[ \\t]*:[ \\t]*([^\\r\\n]+)","gi"
+  ))].map(m=>m[1].trim()))];
+  // Leia direto apenas quando a página contém um pagamento líquido inequívoco.
+  if(!sinalComprovante(texto) || /\b(?:13[º°]|ADIANTAMENTO|ABONO|ESTORNO|EXTRAORDINARI[OA]|COMPLEMENTAR)\b/i.test(texto))return null;
+  const competencias=ler("compet[eê]ncia");
+  const valores=ler("valor l[ií]quido(?: (?:a receber|do benef[ií]cio))?|l[ií]quido a receber");
+  const fontes=ler("fonte pagadora|empregador");
+  const nomes=ler("benefici[aá]rio|nome do empregado|nome do benefici[aá]rio");
+  const cpfs=ler("CPF(?: do (?:empregado|benefici[aá]rio))?");
+  if(competencias.length!==1||valores.length!==1||fontes.length!==1||nomes.length>1||cpfs.length>1||(!nomes.length&&!cpfValido(cpfLimpo(cpfs[0]))))return null;
+  const mes=competencias[0].match(/^(0[1-9]|1[0-2])\/(\d{4})$/);
+  const valor=valores[0].match(/^(?:R\$\s*)?(\d[\d.]*,\d{2})$/);
+  if(!mes||!valor)return null;
+  return {completa:true,tipo:"folha",titular:nomes[0]||"",cpf:cpfs[0]||"",
+    itens:[{competencia:mes[2]+"-"+mes[1],valor:valor[1],fonte:fontes[0],evidencia:competencias[0],eventual:false}]};
+}
 async function lerComprovante(f,pdf,total,referencia){
   const itens=[],nomes=new Set(),cpfs=new Set();
   for(let n=1;n<=total;n++){
@@ -959,7 +1065,11 @@ async function lerComprovante(f,pdf,total,referencia){
     if(!resultado){
       let falhaTexto;
       const leitura=await pagina(f,pdf,n);
-      if(pdf && leitura.texto.length>=60 && leitura.texto.length<=65000){
+      if(pdf){
+        const local=comprovantePeloTexto(leitura.texto);
+        if(local)resultado=validarComprovante(local,leitura.texto);
+      }
+      if(!resultado && pdf && leitura.texto.length>=60 && leitura.texto.length<=65000){
         try {resultado=validarComprovante(await api("comprovante",leitura,referencia),leitura.texto);}
         catch(e){if(acesso(e))throw e;falhaTexto=e;}
       }
@@ -967,7 +1077,7 @@ async function lerComprovante(f,pdf,total,referencia){
         try {
           const imagem=pdf?await pagina(f,pdf,n,true):leitura;
           resultado=validarComprovante(await api("comprovante",imagem,referencia),"");
-        }catch(e){throw Error(origem+" · "+(falhaTexto?.message||e.message));}
+        }catch(e){if(acesso(e))throw e;throw Error(origem+" · "+(falhaTexto?"Texto: "+falhaTexto.message+" Imagem: ":"")+e.message); }
       }
       leituras.set(chave,resultado);
     }
@@ -984,13 +1094,13 @@ async function lerComprovante(f,pdf,total,referencia){
 }
 
 function incluirComprovantes(base,comprovantes,referencia={}){
-  const identificados=new Map(), valoresRegulares=new Map(), mesesComprovados=new Set(), mesesDosDocumentos=new Set(), porArquivo=[...base.porArquivo];
+  const identificados=new Map(), valoresRegulares=new Map(), mesesDosDocumentos=new Set(), porArquivo=[...base.porArquivo];
   for(const a of comprovantes){
     const meses=new Set();
     for(const i of a.itens){
       const centavos=centavosBR(i.valor);
       const exclusao=origemExcluida({pagador:i.fonte,comprovante:true},referencia);
-      const chave=JSON.stringify([i.competencia,normal(i.fonte),i.eventual, i.eventual?centavos:null]);
+      const chave=JSON.stringify([i.competencia,normal(i.fonte),i.eventual,i.pago===false,i.eventual?centavos:null]);
       if(!i.eventual && valoresRegulares.has(chave) && valoresRegulares.get(chave)!==centavos) throw Error("Valores líquidos diferentes para "+i.fonte+" em "+mesBR(i.competencia)+". Confira os comprovantes.");
       if(!i.eventual)valoresRegulares.set(chave,centavos);
       const anterior=identificados.get(chave);
@@ -1000,16 +1110,22 @@ function incluirComprovantes(base,comprovantes,referencia={}){
       }
       meses.add(i.competencia);
       if(!i.eventual) mesesDosDocumentos.add(i.competencia);
-      if(!i.eventual&&!exclusao) mesesComprovados.add(i.competencia);
       if(centavos>0) identificados.set(chave,{data:i.competencia+"-01",centavos,descricao:i.fonte,origem:i.origem,
-        status:i.eventual||exclusao?"REJEITADO":"CONSIDERADO",motivo:exclusao||(i.eventual?"Verba eventual.":"Valor líquido impresso."),comprovante:true});
+        status:i.eventual||exclusao||i.pago===false?"REJEITADO":"CONSIDERADO",motivo:exclusao||(i.pago===false?"Pagamento ainda não comprovado.":i.eventual?"Verba eventual.":"Valor líquido impresso."),comprovante:true,pago:i.pago});
     }
-    porArquivo.push({nome:a.nome,quantidade:a.quantidade,meses:[...meses].sort(),periodos:[]});
+    porArquivo.push({nome:a.nome,quantidade:a.quantidade,meses:[...meses].sort(),periodos:[a.nota,...a.itens.filter(i=>i.pago===false).map(i=>mesBR(i.competencia)+" sem pagamento efetivado")].filter(Boolean)});
   }
-  // Na mesma competência, o comprovante tem prioridade para não somar a renda duas vezes.
-  for(const t of base.linhas){
-    if(t.status!=="REJEITADO" && mesesComprovados.has(t.data.slice(0,7))){
-      t.status="REJEITADO";t.motivo="Competência apurada pelo comprovante. Crédito bancário fora da soma.";
+  // Desconte apenas o depósito da mesma fonte e valor na mesma competência.
+  for(const doc of identificados.values()){
+    if(doc.status!=="CONSIDERADO")continue;
+    const fonte=normal(doc.descricao);
+    const candidatos=base.linhas.filter(t=>t.status!=="REJEITADO" && t.centavos===doc.centavos &&
+      t.data.slice(0,7)===doc.data.slice(0,7) &&
+      (normal(remetenteDoCredito(t))===fonte || (fonte==="INSS" && /^(?:PAGAMENTO|CREDITO|BENEFICIO)(?: (?:DO|DE))? INSS\b/.test(normal(t.descricao)))));
+    if(candidatos.length===1){
+      candidatos[0].status="REJEITADO";candidatos[0].motivo="Pagamento já contado no comprovante da mesma fonte e competência.";
+    }else if(candidatos.length>1){
+      for(const t of candidatos){t.status="REVISAR";t.motivo="Mais de um depósito corresponde ao comprovante. Confira a duplicidade."; }
     }
   }
   const meses=[...new Set([...base.meses,...mesesDosDocumentos])].sort(),lacunas=[];
@@ -1040,8 +1156,35 @@ async function apurar() {
     try {
       const total=pdf?.numPages||1;
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
-      const tipo=identificacoes.get(i);
-      if(tipo?.comprovante || [...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)){
+      const tipoIdentificado=identificacoes.get(i);
+      const tipo=tipoLocalDeRenda(capa)||tipoIdentificado?.tipo;
+      if(tipo==="informativo"){
+        comprovantes.push({nome:f.name,quantidade:total,itens:[],nota:"Documento complementar, sem registro de pagamento."});
+        continue;
+      }
+      if(tipo==="inss"){
+        const itens=[];
+        for(let n=1;n<=total;n++){
+          const texto=n===1?capa:(await pagina(f,pdf,n)).texto;
+          const leitura=lerHistoricoINSS(texto);
+          if(leitura.cpf!==referencia.cpf || (leitura.titular&&normal(leitura.titular)!==normal(referencia.titular)))
+            throw Error(f.name+" · Beneficiário do INSS divergente ou ilegível na página "+n+".");
+          itens.push(...leitura.itens.map(item=>({...item,origem:f.name+" · pág. "+n})));
+        }
+        if(!itens.length)throw Error(f.name+" · Nenhuma competência do INSS localizada.");
+        comprovantes.push({nome:f.name,quantidade:total,itens});
+        continue;
+      }
+      if(tipo==="bradesco"){
+        for(let n=1;n<=total;n++){
+          const l=lerBradesco(await itensDaPagina(pdf,n),referencia);
+          paginas.push({...l,origem:f.name+" · pág. "+n});
+        }
+        const entradas=paginas.some(p=>p.entradasBradesco===null)?null:paginas.reduce((s,p)=>somaExata(s,p.entradasBradesco),0);
+        processados.push({nome:f.name,paginas,entradas,motivo:entradas===null?"total de créditos ausente em alguma página":""});
+        continue;
+      }
+      if(tipoIdentificado?.comprovante || [...(el("comprovantes").files||[])].includes(f) || sinalComprovante(capa) || /comprovante[ _-]+de[ _-]+renda|contracheque|holerite/i.test(f.name)){
         comprovantes.push(await lerComprovante(f,pdf,total,referencia));
         continue;
       }
@@ -1159,7 +1302,7 @@ function atualizarResumo() {
   const conciliacao=relatorio.banco!==null?"Entradas conferidas com o banco "+moeda(relatorio.banco)+" · ":"";
   el("totais").textContent=conciliacao+"Pendente "+moeda(r.valorPendente)+" · Considerado "+moeda(r.aceitos)+" · Rejeitado "+moeda(r.rejeitados)+" · Média mensal "+moeda(r.media);
   const avisos=[];
-  if(relatorio.temComprovantes)avisos.push("Quando há comprovante e extrato no mesmo mês, a apuração usa o comprovante para evitar dupla contagem.");
+  if(relatorio.temComprovantes)avisos.push("Depósitos identificados como o mesmo pagamento do comprovante entram uma vez. Outras fontes são somadas.");
   if(relatorio.semTotal.length)avisos.push("Entradas lidas sem conferência independente de saldo ou total bancário: "+relatorio.semTotal.join(", ")+".");
   el("totais").textContent+=" "+avisos.join(" ");
   controles();
@@ -1281,7 +1424,8 @@ function formatMoeda(val) { return (Number(val) || 0).toLocaleString('pt-BR', { 
       doc.text(`Meses Analisados: ${resumo.quantidade_meses}`, 115, currentY + 13);
 
       const notas=[];
-      if(relatorio.temComprovantes)notas.push("Na mesma competência, o comprovante tem prioridade sobre o extrato para evitar dupla contagem.");
+      if(relatorio.temComprovantes)notas.push("Cada pagamento entra uma vez. Rendimentos de fontes distintas são somados.");
+      for(const a of relatorio.porArquivo){for(const nota of a.periodos)if(/sem pagamento efetivado|documento complementar/i.test(nota))notas.push(a.nome+" · "+nota);}
       for(const arquivo of relatorio.semTotal)notas.push("Somatório dos lançamentos lidos sem conciliação independente: "+arquivo);
       if(notas.length){
         doc.autoTable({startY:currentY+24,body:notas.map(n=>[n]),margin:{top:38,left:11,right:11},
