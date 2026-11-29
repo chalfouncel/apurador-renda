@@ -544,6 +544,16 @@ async function identificarExtrato(f) {
   try {
     const capa=pdf?(await pagina(f,pdf,1)).texto:"";
     const tipo=tipoLocalDeRenda(capa);
+    if(["inter","nubank","operacoes"].includes(tipo)){
+      const linhas=linhasBancarias(await itensDaPagina(pdf,1));
+      const idx=linhas.findIndex(l=>/\bCPF(?:\/CNPJ)?\s*:?\s*[•*.\d]/i.test(l));
+      if(idx>=0){
+        const m=linhas[idx].match(/^(.*?)\bCPF(?:\/CNPJ)?\s*:?\s*([•*.\d-]+)/i);
+        const nome=(m[1].trim()||linhas[idx-1]||"").replace(/\s*[-–:]\s*$/,"").trim();
+        const cpf=cpfLimpo(m[2].replace(/•/g,"*"));
+        if(nome&&cpf)return {f,tipo,nome,cpfs:[cpf],conta:"",origem:"cabeçalho bancário"};
+      }
+    }
     if(tipo==="movimentacoes"){
       const m=capa.match(/(?:^|\n)\s*([^\n]+?)\s*-\s*CPF:\s*([\d.-]+)/i);
       if(m)return {f,tipo,nome:m[1].trim(),cpfs:[cpfLimpo(m[2])].filter(Boolean),conta:"",origem:"cabeçalho bancário"};
@@ -553,7 +563,7 @@ async function identificarExtrato(f) {
       return {f,tipo,nome:titular,cpfs:[],conta:"",origem:"cabeçalho do Bradesco"};
     }
     if(tipo==="inss"||tipo==="informativo"||(!tipo&&sinalComprovante(capa)))throw Error("Este documento não é um extrato bancário.");
-    if(tipo!=="extrato"&&tipo!=="movimentacoes"){
+    if(!["extrato","movimentacoes","inter","nubank","operacoes"].includes(tipo)){
       const dados=await api("tipoExtrato",capa.trim().length>=80?{texto:capa.slice(0,65000)}:await pagina(f,pdf,1,true));
       if(dados.tipo==="outro")throw Error("Este documento não é um extrato bancário.");
       if(dados.tipo!=="extrato")throw Error("Não foi possível identificar o tipo do documento.");
@@ -561,12 +571,13 @@ async function identificarExtrato(f) {
     const nome=saudacaoSantander(capa);
     if(nome) {
       const segunda=pdf.numPages>1?(await pagina(f,pdf,2)).texto:"";
-      const cpfs=[...capa.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
+      const cpfs=[...capa.split(/(?:^|\n)\s*(?:lançamentos|movimentações|detalhe dos movimentos)\b/i)[0].matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
       return {f,nome,cpfs,conta:contaSantander(capa+"\n"+segunda),origem:"saudação do banco"};
     }
     const cabecalho=capa.split(/(?:^|\n)\s*(?:lançamentos|movimentações|detalhe dos movimentos)\b/i)[0];
     const cabCPF=cabecalho.replace(/(\bCPF\s*[:\-]?\s*)0+(\d{11})(?!\d)/gi,"$1$2");
     const cpfs=[...cabCPF.matchAll(/\bCPF\s*[:\-]?\s*([\d*xX]{3}\.?[\d*xX]{3}\.?[\d*xX]{3}-?[\d*xX]{2})(?![\d*xX])/gi)].map(m=>cpfLimpo(m[1])).filter(Boolean);
+    if(cpfs.some(c=>diverge(pessoa.cpf,c)))return {f,nome:"",cpfs,conta:"",origem:"CPF do cabeçalho"};
     if(cpfs.includes(pessoa.cpf) && !cpfs.some(c=>diverge(pessoa.cpf,c)) &&
       cabecalho.split("\n").some(l=>normal(l)===normal(pessoa.titular)))
       return {f,nome:pessoa.titular,cpfs,conta:"",origem:"cabeçalho do extrato"};
@@ -588,7 +599,11 @@ function mostrarGrupos() {
   const painel=el("grupos"); painel.replaceChildren();
   const nomeOficial=normal(pessoa.titular);
   for(const grupo of grupos) {
-    grupo.bloqueado=grupo.registros.some(r=>r.cpfs.some(c=>diverge(pessoa.cpf,c)));
+    grupo.bloqueado=grupo.registros.some(r=>{
+      if(r.cpfs.some(c=>diverge(pessoa.cpf,c)))return true;
+      const nome=normal(r.nome),palavras=nome.split(" ");
+      return r.tipo==="bradesco" && palavras.length>=3 && !String(r.nome).includes("...") && palavras[0].length>2 && palavras[0]!==nomeOficial.split(" ")[0];
+    });
     const automatico=grupo.registros.every(r=>normal(r.nome)===nomeOficial || (r.cpfs.includes(pessoa.cpf)&&(!normal(r.nome)||nomeOficial===normal(r.nome)||nomeOficial.startsWith(normal(r.nome)+" "))));
     const bloco=document.createElement("div"); bloco.className="grupo";
     const titulo=document.createElement("strong");
@@ -602,7 +617,7 @@ function mostrarGrupos() {
     bloco.append(titulo,lista);
     if(grupo.bloqueado||automatico) {
       const nota=document.createElement("p");
-      nota.textContent=grupo.bloqueado?"CPF divergente. Retire ou substitua o extrato.":"Titularidade conferida com o documento.";
+      nota.textContent=grupo.bloqueado?"Titular do extrato divergente. Retire ou substitua o arquivo.":"Titularidade conferida com o documento.";
       bloco.append(nota);
     } else {
       const label=document.createElement("label");
@@ -616,7 +631,7 @@ function mostrarGrupos() {
   }
   const bloqueado=grupos.some(g=>g.bloqueado), pendente=grupos.some(g=>g.caixa);
 
-  if(bloqueado) avisar("Há CPF divergente entre os extratos e o documento.");
+  if(bloqueado) avisar("Há divergência de titularidade entre os extratos e o documento.");
   else if(pendente) avisar("Confira apenas os grupos pendentes.");
   else liberar();
 }
@@ -653,16 +668,38 @@ function validarPagina(j) {
   }
   return j;
 }
+function validarExtracao(j,ref){
+  const pagina=validarPagina(j);
+  for(const t of pagina.transacoes){
+    const origem=remetenteDoCredito(t);
+    const decisao=decisaoBancaria(t.descricao,ref);
+    Object.assign(t,decisao);
+    if(origem)t.remetente=origem;
+  }
+  return pagina;
+}
 async function analisarPagina(f,pdf,n,referencia) {
   const partes=await pagina(f,pdf,n);
-  if(!pdf) return validarPagina(await api("pagina",partes,referencia));
+  if(!pdf) return validarExtracao(await api("pagina",partes,referencia),referencia);
   let erroTexto;
   if(partes.texto.length>=60&&partes.texto.length<=65000) {
-    try { return validarPagina(await api("pagina",partes,referencia)); }
+    try { return validarExtracao(await api("pagina",partes,referencia),referencia); }
     catch(e) { if(acesso(e)) throw e; erroTexto=e; }
   }
-  try { return validarPagina(await api("pagina",await pagina(f,pdf,n,true),referencia)); }
+  try { return validarExtracao(await api("pagina",await pagina(f,pdf,n,true),referencia),referencia); }
   catch(e) { if(acesso(e)||!erroTexto) throw e; throw Error("Texto: "+erroTexto.message+" Imagem: "+e.message); }
+}
+function decidirCreditoIdentificado(t){
+  const d=normal(t.descricao);
+  if(!/^(?:PIX|TED|DOC|TRANSFERENCIA)\b/.test(d))return null;
+  if(/\b(?:DEVOLVID[OA]|DEVOLUCAO|ESTORN[OA]|ESTORNAD[OA]|REEMBOLSO)\b/.test(d))
+    return {status:"REJEITADO",motivo:"Devolução identificada no histórico bancário."};
+  if(!/\b(?:RECEBID[OA]|CREDITO)\b/.test(d))return null;
+  const fonte=remetenteDoCredito(t);
+  const nome=normal(fonte);
+  if(!/^[A-Z]{2,}(?: [A-Z]+)+$/.test(nome)||/\.{2,}|…|\*/.test(fonte)||
+      /\b(?:ORIGEM|DESCONHECID[OA]|IDENTIFICAD[OA]|INFORMAD[OA]|FAVORECIDO|REMETENTE|DIVERSOS|SALARIO|TITULARIDADE|CONTA|RESGATE|EMPRESTIMO|RENDIMENTO|ESTORNO|DEVOLUCAO|CASHBACK)\b/.test(nome))return null;
+  return {status:"CONSIDERADO",motivo:"Transferência recebida de terceiro identificado.",remetente:fonte};
 }
 function consolidar(arquivos,referencia) {
   const meses=new Set(),linhas=[],coincidencias=new Map(),porArquivo=[];
@@ -678,8 +715,13 @@ function consolidar(arquivos,referencia) {
         const exclusao=origemExcluida(t,referencia);
         if(exclusao){
           linha.status="REJEITADO";linha.motivo=exclusao;
-        }else if(linha.status!=="REJEITADO" && remetenteIncompleto(t,referencia)){
-          linha.status="REVISAR";linha.motivo="Nome incompleto compatível com titular ou familiar excluído.";
+        }else if(linha.status!=="REJEITADO"){
+          const identificada=decidirCreditoIdentificado(t);
+          if(identificada)Object.assign(linha,identificada);
+          if(linha.status==="REVISAR"){
+            linha.status="CONSIDERADO";
+            linha.motivo="Entrada bancária sem exceção identificada.";
+          }
         }
         const id=String(t.id_bancario||"").trim();
         const chaves=[id?"id:"+t.data+"|"+t.centavos+"|"+id:"descr:"+t.data+"|"+t.centavos+"|"+t.descricao.trim().toUpperCase()+"|"+remetente];
@@ -755,7 +797,7 @@ function origemExcluida(t,ref){
   if(t.comprovante)return "";
 
   const descr=normal(t.descricao);
-  if(/^(?:RESGATE|RENDIMENTO|RENDIMENTOS|JUROS (?:CREDITADOS|DE APLICACAO|SOBRE SALDO)|CREDITO DE RENDIMENTOS?|CREDITO DE JUROS|DINHEIRO RETIRADO|SALDO (?:ANTERIOR|INICIAL|TRANSPORTADO)|ESTORNO|DEVOLUCAO|REEMBOLSO|PIX DEVOLVIDO|DEPOSITO DO VALOR SOLICITADO EMPRESTIMOS|CREDITO DE EMPRESTIMO)\b/.test(descr))
+  if(/^(?:RESGATE|RENDIMENTO|RENDIMENTOS|JUROS (?:CREDITADOS|DE APLICACAO|SOBRE SALDO)|CREDITO DE RENDIMENTOS?|CREDITO DE JUROS|DINHEIRO RETIRADO|SALDO (?:ANTERIOR|INICIAL|TRANSPORTADO)|ESTORNO|DEVOLUCAO|REEMBOLSO|PIX DEVOLVIDO|CASHBACK|DEPOSITO (?:DO|DE) EMPRESTIMO|ANTECIPACAO FGTS|TRANSFERENCIA DE SALDO NUINVEST|COMPRA DE ACOES|DEPOSITO DO VALOR SOLICITADO EMPRESTIMOS|CREDITO DE EMPRESTIMO)\b/.test(descr))
     return "Movimentação própria, rendimento financeiro ou devolução.";
   if(/^(?:PIX|TRANSFERENCIA|TED|DOC|CREDITO)(?: (?:RECEBID[OA]|ENTRE|DE|PARA|MESMO|MESMA|DA|DO))* (?:MESMA TITULARIDADE|MESMO TITULAR|PROPRIA TITULARIDADE|CONTAS? PROPRIAS?)\b/.test(descr))
     return "Transferência entre contas do titular.";
@@ -770,13 +812,23 @@ function remetenteIncompleto(t,ref){
     return completo!==nome && completo.startsWith(nome+" ");
   });
 }
+function creditoDeFolha(descricao){
+  const termos=normal(descricao).split(" ");
+  // Aceite a natureza bancária completa. Uma palavra solta no nome de uma empresa pode enganar.
+  const prefixos=new Set(["ENTRADA","CRED","CREDITO","CREDITOS","PAG","PG","PGTO","PAGTO","PAGAMENTO","PAGAMENTOS","DE","DO","DA","DOS","DAS","RECEBIMENTO"]);
+  while(prefixos.has(termos[0])) termos.shift();
+  return /^(?:SALARIOS?|ADIANT(?:AMENTO)? (?:SALARIAL|(?:DE )?SALARIOS?)|FOLHA (?:DE )?(?:PAGAMENTO|PGTO|PAGTO|SALARIOS?)|PRO LABORE|CREDITO SALARIAL)$/.test(termos.join(" "));
+}
 function classificarCredito(descricao,ref){
   const d=normal(descricao);
+  if(/^(?:DEPOSITO (?:DO|DE) EMPRESTIMO|APROVACAO DO DINHEIRO EXTRA EMPRESTIMOS)\b/.test(d))return {status:"REJEITADO",motivo:"Crédito de empréstimo identificado no banco."};
+  if(/^SALARIO(?:S)?\s+/.test(d))return {status:"CONSIDERADO",remetente:descricao.replace(/^salários?\s+/i,""),motivo:"Crédito salarial com fonte identificada."};
+  if(/^RECEBIMENTO DE PIX QR CODE /.test(d))return classificarCredito(descricao.replace(/^recebimento de pix qr code\s+/i,"Pix recebido "),ref);
   if(d.startsWith("PIX RECEBIDO ")){
     const remetente=normal(descricao.replace(/^pix recebido\s*/i,""));
     if([ref.titular,ref.pai,ref.mae,ref.conjuge].map(normal).includes(remetente))
       return {status:"REJEITADO",motivo:"Titular ou familiar identificado.",remetente};
-    if(remetente.includes(" ")&&!descricao.includes("..."))
+    if(remetente.includes(" ")&&!/(?:\.{2,}|…|\*)/.test(descricao)&&!(/\b(?:NAO IDENTIFICAD[OA]|NAO INFORMAD[OA]|ORIGEM DESCONHECIDA)\b/.test(remetente)))
       return {status:"CONSIDERADO",motivo:"Pix recebido de terceiro identificado.",remetente};
   }
   if(/^(DINHEIRO RETIRADO |REEMBOLSO DE |RENDIMENTOS$|DEPOSITO DO VALOR SOLICITADO EMPRESTIMOS$)/.test(d))
@@ -819,7 +871,7 @@ function tabelaDoBanco(items,ref){
     if(!descricao) throw Error("Crédito sem descrição identificável.");
     transacoes.push({data:r.data,id_bancario:r.id_bancario,centavos:r.valor,descricao,...classificarCredito(descricao,ref)});
   }
-  return validarPagina({completa:true,meses:[...new Set(registros.map(r=>r.data.slice(0,7)))],transacoes,movimentos:registros.map(({valor,saldo})=>({valor,saldo}))});
+  return validarPagina({completa:true,meses:[...new Set(registros.map(r=>r.data.slice(0,7)))],transacoes,movimentos:registros.map(({valor,saldo,id_bancario,data})=>({valor,saldo,id_bancario,data}))});
 }
 function cabecalhoSaldos(items){
   const cols=items.filter(i=>i.str.trim()).map(i=>({s:i.str.trim(),x:i.transform[4],y:i.transform[5]}));
@@ -848,7 +900,8 @@ function lerTabelaSaldos(items,ref){
     if(numeros.length!==1) throw Error("Colunas de valor e saldo ambíguas em "+c.s+".");
     const num=numeros[0], quantia=centavosBR(num.s);
     if(num.x>=saldo.x-5){eventos.push({data,saldo:quantia});continue;}
-    const descricao=partes.filter(i=>i.x<valor.x-5).sort((a,b)=>Math.abs(b.y-a.y)<3?a.x-b.x:b.y-a.y).map(i=>i.s).join(" ");
+    const colDesc=cols.find(i=>Math.abs(i.y-d.y)<3&&/^descri/i.test(i.s));
+    const descricao=[false,true].flatMap(direita=>partes.filter(i=>i.x<valor.x-5&&Boolean(colDesc&&i.x>=colDesc.x-3)===direita).sort((a,b)=>Math.abs(b.y-a.y)<3?a.x-b.x:b.y-a.y).map(i=>i.s)).join(" ");
     if(!descricao) throw Error("Movimento sem descrição em "+c.s+".");
     meses.add(data.slice(0,7));
     eventos.push({data,valor:quantia});
@@ -994,8 +1047,92 @@ async function lerRelatorioMovimentacoes(pdf,arquivo,ref){
   return {nome:arquivo,paginas,entradas:entrada};
 }
 
+function linhasBancarias(items){
+  const linhas=[];
+  for(const item of items.filter(i=>i.str?.trim()).sort((a,b)=>b.transform[5]-a.transform[5]||a.transform[4]-b.transform[4])){
+    let l=linhas.at(-1);
+    if(!l||Math.abs(l.y-item.transform[5])>2){l={y:item.transform[5],partes:[]};linhas.push(l);}
+    l.partes.push(item);
+  }
+  return linhas.map(l=>l.partes.sort((a,b)=>a.transform[4]-b.transform[4]).map(i=>i.str.trim()).join(" ").replace(/\s+/g," ").trim());
+}
+function dataDoBanco(dia,mes,ano){
+  const n="JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".split(" ").indexOf(normal(mes).slice(0,3))+1;
+  if(!n)throw Error("Mês do extrato não reconhecido.");
+  return ano+"-"+String(n).padStart(2,"0")+"-"+dia.padStart(2,"0");
+}
+function decisaoBancaria(descricao,ref){
+  const d=normal(descricao);
+  if(d==="CREDITO EM CONTA")return {status:"REVISAR",motivo:"O banco informa apenas crédito em conta. Não identifica pagador nem natureza do valor."};
+  if(/^(?:ESTORNO|REEMBOLSO|CASHBACK|RESGATE|DEPOSITO DE EMPRESTIMO|ANTECIPACAO FGTS|COMPRA DE ACOES|TRANSFERENCIA DE SALDO NUINVEST)\b/.test(d))
+    return {status:"REJEITADO",motivo:"Estorno, crédito financeiro ou movimentação de recursos próprios."};
+  const fonte=descricao.match(/^Transferência recebida(?: pelo Pix(?: via(?: Open Banking)?)?)?\s+(.+)/i)?.[1]?.split(/\s+-\s*(?=[•*\d]|$)|\s+[•*]{2,}/)[0].trim();
+  if(fonte)return {...classificarCredito("Pix recebido "+fonte,ref),remetente:fonte};
+  return classificarCredito(descricao,ref);
+}
+function lerExtratoPorLinhas(tipo,folhas,nome,ref){
+  const bancoNU=tipo==="nubank";
+  const paginas=[];
+  let data="",grupo="",subtotal=0,somaGrupo=0,entradas=0,saidas=0,saldo=null,saldoDia=null;
+  let linhaPendente=null;
+  const resumo={};
+  function conferirGrupo(){
+    if(grupo&&somaGrupo!==subtotal)throw Error(nome+" · Os lançamentos de "+dataBR(data)+" divergem do subtotal de "+grupo+".");
+    if(!bancoNU&&saldoDia!==null&&saldo!==saldoDia)throw Error(nome+" · Saldo diário divergente em "+dataBR(data)+".");
+  }
+  for(const [i,linhas] of folhas.entries()){
+    const meses=new Set(),transacoes=[];
+    for(const linha of linhas){
+      const l=linha.trim().replace(/\s+/g," ");
+      if(bancoNU&&i===0&&!grupo){
+        for(const [rotulo,chave] of [["Saldo inicial","inicial"],["Total de entradas","entrada"],["Total de saídas","saida"],["Saldo final do período","final"],["Rendimento líquido","rendimento"]]){
+          const m=l.match(new RegExp("(?:^| )"+rotulo+"\\s+([+-]?\\s*[\\d.]+,\\d{2})$","i"));
+          if(m&&resumo[chave]===undefined)resumo[chave]=centavosBR(m[1].replace("+",""));
+        }
+      }
+      if(bancoNU){
+        const g=l.match(/^(?:(\d{2}) ([A-ZÇ]{3}) (\d{4}) )?Total de (entradas|saídas)\s+[+-]\s*([\d.]+,\d{2})$/i);
+        if(g&&(g[1]||data)){conferirGrupo();if(g[1])data=dataDoBanco(g[1],g[2],g[3]);meses.add(data.slice(0,7));grupo=g[4].toLowerCase();subtotal=centavosBR(g[5]);somaGrupo=0;linhaPendente=null;continue;}
+        if(!grupo)continue;
+        const m=l.match(/^(.+?)\s+([\d.]+,\d{2})$/);
+        if(!m){
+          // A identificação de um Pix pode continuar na linha seguinte, antes do CPF/CNPJ.
+          if(linhaPendente&&/\s+-\s*(?:[•*]{2}|\d{2}\.\d{3})/.test(l)&&!/^(?:CPF|Tem alguma|Extrato gerado)/i.test(l)){
+            linhaPendente.descricao+=" "+l;Object.assign(linhaPendente,decisaoBancaria(linhaPendente.descricao,ref));linhaPendente=null;
+          }
+          continue;
+        }
+        const v=centavosBR(m[2]);somaGrupo=somaExata(somaGrupo,v);linhaPendente=null;
+        if(grupo==="saídas"){saidas=somaExata(saidas,v);continue;}
+        entradas=somaExata(entradas,v);
+        const descricao=m[1],t={data,descricao,centavos:v,...decisaoBancaria(descricao,ref)};
+        if(/^transferência recebida/i.test(descricao)&&!/[•*]{2}|\d{2}\.\d{3}| -/.test(descricao))linhaPendente=t;
+        transacoes.push(t);
+      }else{
+        const g=l.match(/^(\d{1,2}) de (\S+) de (\d{4}) Saldo do dia:\s*(-?R\$\s*[\d.]+,\d{2})/i);
+        const moeda=s=>centavosBR(s.replace(/R\$|\s/g,""));
+        if(g){conferirGrupo();data=dataDoBanco(g[1],g[2],g[3]);saldoDia=moeda(g[4]);meses.add(data.slice(0,7));continue;}
+        const m=l.match(/^(.+?)\s+(-?\s*R\$\s*[\d.]+,\d{2})\s+(-?\s*R\$\s*[\d.]+,\d{2})$/);
+        if(!data||!m)continue;
+        const v=moeda(m[2]),fim=moeda(m[3]);if(saldo!==null&&somaExata(saldo,v)!==fim)throw Error(nome+" · Saldo da operação divergente em "+dataBR(data)+".");
+        saldo=fim;if(v<=0)continue;
+        const descricao=m[1].replace(/^Pix recebido:\s*["“]?(?:Cp\s*:\s*\d+-|\d[\d ]+\s+)?/i,"Pix recebido ").replace(/["”]$/,"").trim();
+        entradas=somaExata(entradas,v);transacoes.push({data,descricao,centavos:v,...decisaoBancaria(descricao,ref)});
+      }
+    }
+    paginas.push(validarPagina({completa:true,meses:[...meses],transacoes,origem:nome+" · pág. "+(i+1)}));
+  }
+  conferirGrupo();
+  if(bancoNU&&(!grupo||resumo.entrada!==entradas||resumo.saida!==-saidas||resumo.inicial+entradas-saidas+(resumo.rendimento||0)!==resumo.final))throw Error(nome+" · Resumo mensal divergente ou incompleto.");
+  if(!bancoNU&&saldo===null)throw Error(nome+" · Nenhum saldo por transação encontrado.");
+  return {nome,paginas,entradas};
+}
+
 function tipoLocalDeRenda(texto){
   const t=normal(texto);
+  if(t.includes("SALDO POR TRANSACAO")&&t.includes("BANCO INTER"))return "inter";
+  if(t.includes("VALORES EM R")&&t.includes("RENDIMENTO LIQUIDO")&&t.includes("TOTAL DE ENTRADAS")&&t.includes("TOTAL DE SAIDAS"))return "nubank";
+  if(t.includes("DETALHE DOS MOVIMENTOS")&&t.includes("ID DA OPERACAO"))return "operacoes";
   if(t.includes("RELATORIO DE MOVIMENTACOES")&&t.includes("TIPO DE TRANSACAO NOME DETALHE VALOR")&&t.includes("TOTAL DE ENTRADAS"))return "movimentacoes";
   if(/\bBRADESCO CELULAR\b/.test(t) && /\bDATA HISTORICO DOCTO CREDITO R DEBITO R SALDO R\b/.test(t))return "bradesco";
   if(/\bINSS INSTITUTO NACIONAL DO SEGURO SOCIAL\b/.test(t) && /\bHISTORICO DE CREDITOS\b/.test(t))return "inss";
@@ -1238,6 +1375,11 @@ async function apurar() {
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
       const tipoIdentificado=identificacoes.get(i);
       const tipo=tipoLocalDeRenda(capa)||tipoIdentificado?.tipo;
+      if(tipo==="nubank"||tipo==="inter"){
+        const folhas=[];
+        for(let n=1;n<=total;n++)folhas.push(linhasBancarias(await itensDaPagina(pdf,n)));
+        processados.push(lerExtratoPorLinhas(tipo,folhas,f.name,referencia));continue;
+      }
       if(tipo==="movimentacoes"){
         processados.push(await lerRelatorioMovimentacoes(pdf,f.name,referencia));
         continue;
@@ -1255,7 +1397,7 @@ async function apurar() {
       const itensCapa=pdf&&!tabular?await itensDaPagina(pdf,1):[];
       const cab=cabecalhoSaldos(itensCapa);
       const primeiraData=cab?.cols.filter(c=>Math.abs(c.x-cab.d.x)<4 && c.y<cab.d.y && /^\d{2}\/\d{2}\/\d{4}$/.test(c.s)).sort((a,b)=>b.y-a.y)[0];
-      const comSaldos=primeiraData && cab.cols.some(c=>Math.abs(c.y-primeiraData.y)<4 && c.x>=cab.saldo.x-5 && /^-?[\d.]+,\d{2}$/.test(c.s)) && !cab.cols.some(c=>Math.abs(c.y-primeiraData.y)<4 && c.x>cab.d.x+4 && c.x<cab.saldo.x-5);
+      const comSaldos=Boolean(primeiraData && cab.cols.some(c=>c.y<cab.d.y && c.x>=cab.saldo.x-5 && /^-?[\d.]+,\d{2}$/.test(c.s)));
       const saldoImpresso=rotulo=>{
         const m=capa.match(new RegExp(rotulo+"\\s*:\\s*R\\$\\s*(-?[\\d.]+,\\d{2})","i"));
         if(!m) return null;
@@ -1267,7 +1409,7 @@ async function apurar() {
         const origem=f.name+" · pág. "+n,chave=JSON.stringify([i,n,referencia]);
         avisar("Arquivo "+(i+1)+"/"+arquivos.length+" · página "+n+"/"+total+"\n"+f.name);
         if(!leituras.has(chave)) {
-          const contexto={...referencia,diretriz:"Créditos de terceiros identificados contam, inclusive de filhos. Excluir titular, pai, mãe e cônjuge identificados. Mesmo pagador e valor em datas diferentes são créditos distintos. Retorne remetente quando identificado. Reserve REVISAR para dúvida concreta.",numeroPagina:n,totalPaginas:total,
+          const contexto={...referencia,diretriz:"Créditos de terceiros identificados contam, inclusive de filhos. Excluir titular, pai, mãe e cônjuge identificados. Mesmo pagador e valor em datas diferentes são créditos distintos. Retorne remetente quando identificado. Inclua todo crédito efetivo mesmo sem pagador ou natureza. Aplique apenas as exclusões identificadas no extrato.",numeroPagina:n,totalPaginas:total,
             periodoInformadoNaCapa:String(paginas[0]?.periodo||"").slice(0,200),
             mesesJaIdentificadosNesteArquivo:[...new Set([...(paginas[0]?.meses||[]),...(paginas.at(-1)?.meses||[])])].slice(0,24)};
           try {
@@ -1287,8 +1429,17 @@ async function apurar() {
         }
         paginas.push(leituras.get(chave));
       }
+      if(tabular){
+        const pagamentos=new Set(paginas.flatMap(p=>p.movimentos||[]).filter(m=>m.valor<0).map(m=>m.data+"|"+m.id_bancario));
+        for(const t of paginas.flatMap(p=>p.transacoes))if(/^TRANSFERENCIA ENVIADA\b/.test(normal(t.descricao))&&pagamentos.has(t.data+"|"+t.id_bancario))Object.assign(t,{status:"REJEITADO",motivo:"Crédito vinculado ao identificador de um pagamento do titular."});
+      }
       let resultado=conferirArquivo(f.name,paginas,totais,tabular?saldoImpresso("Saldo inicial"):null,tabular?saldoImpresso("Saldo final"):null);
       if(comSaldos){
+        const eventos=paginas.flatMap(p=>p.eventos);
+        if(eventos[0]?.valor!==undefined&&eventos.at(-1)?.saldo!==undefined&&eventos[0].data>eventos.at(-1).data){
+          const fechamento=capa.match(/Saldo em conta\s*R\$\s*(-?[\d.]+,\d{2})/i);
+          if(fechamento)paginas[0].eventos.unshift({data:eventos[0].data,saldo:centavosBR(fechamento[1])});
+        }
         const comprovado=conciliarSaldosDatados(paginas);
         if(comprovado.entradas!==null && (resultado.entradas!==null || totais.length===0)) resultado=comprovado;
       }
