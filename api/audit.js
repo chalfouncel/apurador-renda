@@ -3,6 +3,7 @@ export const maxDuration = 60;
 const GEMINI = "https://generativelanguage.googleapis.com/v1beta";
 
 const instrucoes = {
+  tipoExtrato: "Classifique a página do arquivo. Extrato bancário inclui extrato de conta de pagamento e capa bancária identificada como extrato. Comprovante de PIX isolado, benefício do INSS, folha, contrato, fatura de cartão ou documento de identidade são outro. Para imagem sem informação suficiente use incerto. Responda somente JSON com tipo igual a extrato, outro ou incerto.",
   titular: `
     Identifique o titular pelo cabeçalho, identificação da conta ou saudação
     personalizada. Nunca use nomes de remetentes, favorecidos ou Pix para
@@ -114,6 +115,10 @@ function interpretar(nome, bruto, operacao) {
     throw Error(`${nome}: resposta vazia ou fora do formato JSON.`);
   }
 
+  if (operacao === "tipoExtrato") {
+    if (!["extrato","outro","incerto"].includes(dados?.tipo)) throw Error(nome+": classificação inválida.");
+    return {tipo:dados.tipo};
+  }
   if (operacao === "comprovante") {
     if (dados && typeof dados === "object" && !Array.isArray(dados)) {
       // Páginas de continuação podem trazer identificação ausente ou CPF numérico.
