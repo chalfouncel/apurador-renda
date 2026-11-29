@@ -544,12 +544,16 @@ async function identificarExtrato(f) {
   try {
     const capa=pdf?(await pagina(f,pdf,1)).texto:"";
     const tipo=tipoLocalDeRenda(capa);
+    if(tipo==="movimentacoes"){
+      const m=capa.match(/(?:^|\n)\s*([^\n]+?)\s*-\s*CPF:\s*([\d.-]+)/i);
+      if(m)return {f,tipo,nome:m[1].trim(),cpfs:[cpfLimpo(m[2])].filter(Boolean),conta:"",origem:"cabeçalho bancário"};
+    }
     if(tipo==="bradesco"){
       const titular=capa.match(/(?:^|\n)\s*Nome\s*:\s*([^\r\n]+)/i)?.[1]?.trim()||"";
       return {f,tipo,nome:titular,cpfs:[],conta:"",origem:"cabeçalho do Bradesco"};
     }
     if(tipo==="inss"||tipo==="informativo"||(!tipo&&sinalComprovante(capa)))throw Error("Este documento não é um extrato bancário.");
-    if(tipo!=="extrato"){
+    if(tipo!=="extrato"&&tipo!=="movimentacoes"){
       const dados=await api("tipoExtrato",capa.trim().length>=80?{texto:capa.slice(0,65000)}:await pagina(f,pdf,1,true));
       if(dados.tipo==="outro")throw Error("Este documento não é um extrato bancário.");
       if(dados.tipo!=="extrato")throw Error("Não foi possível identificar o tipo do documento.");
@@ -930,8 +934,57 @@ function conferirArquivo(nome,paginas,totais,saldoInicial,saldoFinal){
   return {entradas:null,motivo:totais.length?"subtotais sem cobertura mensal completa":"total de entradas não localizado no texto e sem saldos conciliáveis"};
 }
 
+async function lerRelatorioMovimentacoes(pdf,arquivo,ref){
+  const mesesBR="jan fev mar abr mai jun jul ago set out nov dez".split(" ");
+  const valor=s=>centavosBR(s.replace(/^\+\s*/,""));
+  let saldo,entrada=0,saida=0,esperado,ultimaData="";
+  const paginas=[];
+  for(let n=1;n<=pdf.numPages;n++){
+    const cel=(await itensDaPagina(pdf,n)).filter(c=>c.str.trim()).map(c=>({s:c.str.trim(),y:c.transform[5],x:c.transform[4]}));
+    const falha=m=>{throw Error(arquivo+" · pág. "+n+" · "+m);};
+    if(n===1){
+      const valores=cel.slice(0,cel.findIndex(c=>c.s==="Data")).map(c=>c.s);
+      const ler=nome=>{const i=valores.indexOf(nome);if(i<0)falha("Resumo bancário incompleto.");return valor(valores[i+1]);};
+      saldo=ler("Saldo inicial");
+      esperado={entrada:ler("Total de entradas"),saida:Math.abs(ler("Total de saídas")),fim:valor(valores.at(-1))};
+    }
+    const cab=cel.filter(c=>c.s==="Hora").sort((a,b)=>b.y-a.y);
+    const datas=cel.filter(c=>/^\d{2} [a-z]{3}, \d{4}$/i.test(c.s)).sort((a,b)=>b.y-a.y);
+    if(!cab.length||cab.length!==datas.length)falha("Não foi possível associar cada tabela à sua data.");
+    const linhas=[],meses=new Set();
+    for(const [i,c] of cab.entries()){
+      const [dia,mes,ano]=datas[i].s.replace(",","").toLowerCase().split(" ");
+      const data=ano+"-"+String(mesesBR.indexOf(mes)+1).padStart(2,"0")+"-"+dia;
+      if(!mesesBR.includes(mes)||data<ultimaData||datas[i].y>=c.y||datas[i].y<=(cab[i+1]?.y??-Infinity))falha("Data da tabela inconsistente.");
+      ultimaData=data;meses.add(data.slice(0,7));
+      const bloco=cel.filter(o=>o.y<c.y-1&&o.y>(cab[i+1]?.y??-Infinity));
+      const horas=bloco.filter(o=>Math.abs(o.x-c.x)<3&&/^\d\d:\d\d$/.test(o.s)).sort((a,b)=>b.y-a.y);
+      for(const h of horas){
+        const partes=bloco.filter(o=>Math.abs(o.y-h.y)<2&&o.x>h.x+2).sort((a,b)=>a.x-b.x).map(o=>o.s);
+        const moeda=partes.pop();
+        if(!/^[+-]\s*[\d.]+,\d{2}$/.test(moeda))falha("Valor ausente na operação das "+h.s+".");
+        const v=valor(moeda);saldo=somaExata(saldo,v);
+        if(v<0){saida=somaExata(saida,-v);continue;}
+        if(!v)continue;
+        entrada=somaExata(entrada,v);
+        const tipo=partes.shift(),detalhe=partes.pop(),nome=partes.join(" ");
+        const descricao=tipo==="Pix"&&detalhe==="Recebido"?"Pix recebido "+nome.replace(/^Pix\s+/i,""):nome||[tipo,detalhe].join(" ");
+        linhas.push({data,descricao,centavos:v,...classificarCredito(descricao,ref)});
+      }
+      for(const fim of bloco.filter(o=>o.s==="Saldo do dia")){
+        const impresso=bloco.find(o=>o.x>fim.x&&Math.abs(o.y-fim.y)<2&&/^[+-]?\s*[\d.]+,\d{2}$/.test(o.s));
+        if(!impresso||valor(impresso.s)!==saldo)falha("Saldo diário divergente em "+dataBR(data)+".");
+      }
+    }
+    paginas.push({...validarPagina({completa:true,meses:[...meses],transacoes:linhas}),origem:arquivo+" · pág. "+n});
+  }
+  if(entrada!==esperado.entrada||saida!==esperado.saida||saldo!==esperado.fim)throw Error(arquivo+" · Os lançamentos não fecham com o resumo do banco.");
+  return {nome:arquivo,paginas,entradas:entrada};
+}
+
 function tipoLocalDeRenda(texto){
   const t=normal(texto);
+  if(t.includes("RELATORIO DE MOVIMENTACOES")&&t.includes("TIPO DE TRANSACAO NOME DETALHE VALOR")&&t.includes("TOTAL DE ENTRADAS"))return "movimentacoes";
   if(/\bBRADESCO CELULAR\b/.test(t) && /\bDATA HISTORICO DOCTO CREDITO R DEBITO R SALDO R\b/.test(t))return "bradesco";
   if(/\bINSS INSTITUTO NACIONAL DO SEGURO SOCIAL\b/.test(t) && /\bHISTORICO DE CREDITOS\b/.test(t))return "inss";
   if(/\bTERMO DE COMPROMISSO DE ESTAGIO\b/.test(t) ||
@@ -1159,8 +1212,13 @@ async function apurar() {
   const referencia={...pessoa};
   for(const campo of familiares) referencia[campo]=el(campo).value.trim();
   limparResultado();
-  const arquivos=arquivosDeRenda(),processados=[];
+  const arquivos=arquivosDeRenda(),processados=[],vistos=new Set(),copias=[];
   for(const [i,f] of arquivos.entries()) {
+    if(arquivos.length>1){
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await f.arrayBuffer()))).join(".");
+      if(vistos.has(hash)){copias.push(f.name);continue;}
+      vistos.add(hash);
+    }
     const pdf=await abrirPDF(f),paginas=[],totais=[];
 
     try {
@@ -1168,6 +1226,10 @@ async function apurar() {
       const capa=pdf?(await pagina(f,pdf,1)).texto:"";
       const tipoIdentificado=identificacoes.get(i);
       const tipo=tipoLocalDeRenda(capa)||tipoIdentificado?.tipo;
+      if(tipo==="movimentacoes"){
+        processados.push(await lerRelatorioMovimentacoes(pdf,f.name,referencia));
+        continue;
+      }
       if(tipo==="bradesco"){
         for(let n=1;n<=total;n++){
           const l=lerBradesco(await itensDaPagina(pdf,n),referencia);
@@ -1235,7 +1297,7 @@ async function apurar() {
   }
   relatorio={...consolidar(processados,referencia),referencia,finalidade,temComprovantes:false,semTotal:processados.filter(a=>a.entradas===null).map(a=>a.nome+" ("+a.motivo+")"),banco:!processados.length||processados.some(a=>a.entradas===null)?null:processados.reduce((s,a)=>somaExata(s,a.entradas),0)};
   mostrarResultado();
-  avisar("Leitura concluída. O período foi identificado nos documentos.");
+  avisar("Leitura concluída."+(copias.length?" Cópias idênticas ignoradas: "+copias.join(", "):""));
 }
 function celula(tr,texto) {
   const td=document.createElement("td"); td.textContent=texto; tr.append(td); return td;
