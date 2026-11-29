@@ -959,17 +959,29 @@ async function lerRelatorioMovimentacoes(pdf,arquivo,ref){
       ultimaData=data;meses.add(data.slice(0,7));
       const bloco=cel.filter(o=>o.y<c.y-1&&o.y>(cab[i+1]?.y??-Infinity));
       const horas=bloco.filter(o=>Math.abs(o.x-c.x)<3&&/^\d\d:\d\d$/.test(o.s)).sort((a,b)=>b.y-a.y);
-      for(const h of horas){
-        const partes=bloco.filter(o=>Math.abs(o.y-h.y)<2&&o.x>h.x+2).sort((a,b)=>a.x-b.x).map(o=>o.s);
-        const moeda=partes.pop();
+      const titulos=cel.filter(o=>Math.abs(o.y-c.y)<2);
+      const col=t=>titulos.find(o=>o.s===t)?.x;
+      const tipoX=col("Tipo de transação"),nomeX=col("Nome"),detalheX=col("Detalhe"),valorX=col("Valor (R$)");
+      if(!(tipoX<nomeX&&nomeX<detalheX&&detalheX<valorX))falha("Cabeçalho da tabela incompleto.");
+      for(const [k,h] of horas.entries()){
+        const acima=((horas[k-1]?.y??c.y)+h.y)/2;
+        const abaixo=(h.y+(horas[k+1]?.y??bloco.find(o=>o.s==="Saldo do dia"&&o.y<h.y)?.y??(h.y-24)))/2;
+        const faixa=bloco.filter(o=>o.y<acima&&o.y>=abaixo);
+        const campo=(de,ate)=>faixa.filter(o=>o.x>=de-2&&o.x<ate-2).sort((a,b)=>Math.abs(a.y-b.y)<1?a.x-b.x:b.y-a.y).map(o=>o.s).join(" ").trim();
+        const moeda=campo(valorX,Infinity);
         if(!/^[+-]\s*[\d.]+,\d{2}$/.test(moeda))falha("Valor ausente na operação das "+h.s+".");
         const v=valor(moeda);saldo=somaExata(saldo,v);
         if(v<0){saida=somaExata(saida,-v);continue;}
         if(!v)continue;
         entrada=somaExata(entrada,v);
-        const tipo=partes.shift(),detalhe=partes.pop(),nome=partes.join(" ");
-        const descricao=tipo==="Pix"&&detalhe==="Recebido"?"Pix recebido "+nome.replace(/^Pix\s+/i,""):nome||[tipo,detalhe].join(" ");
-        linhas.push({data,descricao,centavos:v,...classificarCredito(descricao,ref)});
+        const tipo=campo(tipoX,nomeX),nome=campo(nomeX,detalheX),detalhe=campo(detalheX,valorX);
+        const descricao=tipo==="Pix"?"Pix "+detalhe.toLowerCase()+" "+nome.replace(/^Pix\s+/i,""):[tipo,nome,detalhe].filter(Boolean).join(" · ");
+        let decisao=classificarCredito(descricao,ref);
+        if(/^(REEMBOLSO|CASHBACK|ESTORNO)\b/.test(normal(nome))||normal(detalhe)==="DEVOLVIDO")
+          decisao={status:"REJEITADO",motivo:"Devolução, reembolso ou cashback identificado no extrato."};
+        else if(normal(tipo)==="DEPOSITO DE VENDAS"&&/^VENDA\b/.test(normal(nome)))
+          decisao={status:"CONSIDERADO",motivo:"Recebimento de vendas identificado pela instituição."};
+        linhas.push({data,descricao,centavos:v,...decisao});
       }
       for(const fim of bloco.filter(o=>o.s==="Saldo do dia")){
         const impresso=bloco.find(o=>o.x>fim.x&&Math.abs(o.y-fim.y)<2&&/^[+-]?\s*[\d.]+,\d{2}$/.test(o.s));
